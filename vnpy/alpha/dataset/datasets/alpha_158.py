@@ -1,58 +1,6 @@
-import numpy as np
 import polars as pl
 
-from vnpy.alpha.dataset import (
-    AlphaDataset,
-    process_replace_inf,
-    process_cs_fill_na,
-    process_fill_na,
-    process_drop_feature,
-    process_robust_zscore_norm,
-    process_drop_na,
-)
-
-
-def _feature_columns(df: pl.DataFrame) -> list[str]:
-    if "label" in df.columns:
-        return list(df.columns[2:-1])
-    return list(df.columns[2:])
-
-
-def _invalid_feature_names(df: pl.DataFrame) -> list[str]:
-    feature_columns = _feature_columns(df)
-    if not feature_columns:
-        return []
-
-    X = df.select(feature_columns).to_numpy()
-    invalid_names: list[str] = []
-
-    for idx, name in enumerate(feature_columns):
-        values = np.asarray(X[:, idx], dtype=np.float64)
-        finite_values = values[np.isfinite(values)]
-
-        if finite_values.size == 0:
-            invalid_names.append(name)
-            continue
-
-        if np.nanstd(finite_values) <= 1e-12:
-            invalid_names.append(name)
-
-    return invalid_names
-
-
-def _drop_invalid_features(df: pl.DataFrame) -> pl.DataFrame:
-    invalid_names = _invalid_feature_names(df)
-    if not invalid_names:
-        return df
-    return process_drop_feature(df, invalid_names)
-
-
-def _drop_invalid_labels(df: pl.DataFrame) -> pl.DataFrame:
-    if "label" not in df.columns:
-        return df
-
-    df = process_replace_inf(df, names=["label"])
-    return process_drop_na(df, subset=["label"])
+from vnpy.alpha import AlphaDataset
 
 
 class Alpha158(AlphaDataset):
@@ -73,6 +21,7 @@ class Alpha158(AlphaDataset):
             test_period=test_period,
         )
 
+        # Candlestick pattern features
         self.add_feature("kmid", "(close - open) / open")
         self.add_feature("klen", "(high - low) / open")
         self.add_feature("kmid_2", "(close - open) / (high - low + 1e-12)")
@@ -83,9 +32,11 @@ class Alpha158(AlphaDataset):
         self.add_feature("ksft", "(close * 2 - high - low) / open")
         self.add_feature("ksft_2", "(close * 2 - high - low) / (high - low + 1e-12)")
 
+        # Price change features
         for field in ["open", "high", "low", "vwap"]:
             self.add_feature(f"{field}_0", f"{field} / close")
 
+        # Time series features
         windows: list[int] = [5, 10, 20, 30, 60]
 
         for w in windows:
@@ -175,26 +126,5 @@ class Alpha158(AlphaDataset):
         for w in windows:
             self.add_feature(f"vsumd_{w}", f"(ts_sum(ts_greater(volume - ts_delay(volume, 1), 0), {w}) - ts_sum(ts_greater(ts_delay(volume, 1) - volume, 0), {w})) / (ts_sum(ts_abs(volume - ts_delay(volume, 1)), {w}) + 1e-12)")
 
+        # Set label
         self.set_label("ts_delay(close, -3) / ts_delay(close, -1) - 1")
-
-        train_start, train_end = train_period
-
-        self.add_processor("infer", lambda df: process_replace_inf(df))
-        self.add_processor("infer", lambda df: process_cs_fill_na(df))
-        self.add_processor("infer", _drop_invalid_features)
-        self.add_processor("infer", lambda df: process_fill_na(df, value=0.0))
-
-        self.add_processor("learn", lambda df: process_replace_inf(df))
-        self.add_processor("learn", _drop_invalid_features)
-        self.add_processor(
-            "learn",
-            lambda df: process_robust_zscore_norm(
-                df,
-                fit_start_time=train_start,
-                fit_end_time=train_end,
-                clip_outlier=True,
-                clip_value=5.0,
-            )
-        )
-        self.add_processor("learn", lambda df: process_fill_na(df, value=0.0))
-        self.add_processor("learn", _drop_invalid_labels)

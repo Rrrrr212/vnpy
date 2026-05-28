@@ -22,7 +22,6 @@ class AlphaLab:
 
     def __init__(self, lab_path: str) -> None:
         """Constructor"""
-        # Set data paths
         self.lab_path: Path = Path(lab_path)
 
         self.daily_path: Path = self.lab_path.joinpath("daily")
@@ -35,7 +34,6 @@ class AlphaLab:
 
         self.contract_path: Path = self.lab_path.joinpath("contract.json")
 
-        # Create folders
         for path in [
             self.lab_path,
             self.daily_path,
@@ -43,7 +41,7 @@ class AlphaLab:
             self.component_path,
             self.dataset_path,
             self.model_path,
-            self.signal_path
+            self.signal_path,
         ]:
             if not path.exists():
                 path.mkdir(parents=True)
@@ -53,7 +51,6 @@ class AlphaLab:
         if not bars:
             return
 
-        # Get file path
         bar: BarData = bars[0]
 
         if bar.interval == Interval.DAILY:
@@ -74,23 +71,18 @@ class AlphaLab:
                 "close": bar.close_price,
                 "volume": bar.volume,
                 "turnover": bar.turnover,
-                "open_interest": bar.open_interest
+                "open_interest": bar.open_interest,
             }
             data.append(bar_data)
 
         new_df: pl.DataFrame = pl.DataFrame(data)
 
-        # If file exists, read and merge
         if file_path.exists():
             old_df: pl.DataFrame = pl.read_parquet(file_path)
-
             new_df = pl.concat([old_df, new_df])
-
             new_df = new_df.unique(subset=["datetime"])
-
             new_df = new_df.sort("datetime")
 
-        # Save to file
         new_df.write_parquet(file_path)
 
     def load_bar_data(
@@ -98,17 +90,15 @@ class AlphaLab:
         vt_symbol: str,
         interval: Interval | str,
         start: datetime | str,
-        end: datetime | str
+        end: datetime | str,
     ) -> list[BarData]:
         """Load bar data"""
-        # Convert types
         if isinstance(interval, str):
             interval = Interval(interval)
 
         start = to_datetime(start)
         end = to_datetime(end)
 
-        # Get folder path
         if interval == Interval.DAILY:
             folder_path: Path = self.daily_path
         elif interval == Interval.MINUTE:
@@ -117,21 +107,15 @@ class AlphaLab:
             logger.error(f"Unsupported interval {interval.value}")
             return []
 
-        # Check if file exists
         file_path: Path = folder_path.joinpath(f"{vt_symbol}.parquet")
         if not file_path.exists():
             logger.error(f"File {file_path} does not exist")
             return []
 
-        # Open file
         df: pl.DataFrame = pl.read_parquet(file_path)
-
-        # Filter by date range
         df = df.filter((pl.col("datetime") >= start) & (pl.col("datetime") <= end))
 
-        # Convert to BarData objects
         bars: list[BarData] = []
-
         symbol, exchange = extract_vt_symbol(vt_symbol)
 
         for row in df.iter_rows(named=True):
@@ -147,7 +131,7 @@ class AlphaLab:
                 volume=row["volume"],
                 turnover=row["turnover"],
                 open_interest=row["open_interest"],
-                gateway_name="DB"
+                gateway_name="DB",
             )
             bars.append(bar)
 
@@ -159,20 +143,18 @@ class AlphaLab:
         interval: Interval | str,
         start: datetime | str,
         end: datetime | str,
-        extended_days: int
+        extended_days: int,
     ) -> pl.DataFrame | None:
         """Load bar data as DataFrame"""
         if not vt_symbols:
             return None
 
-        # Convert types
         if isinstance(interval, str):
             interval = Interval(interval)
 
         start = to_datetime(start) - timedelta(days=extended_days)
-        end = to_datetime(end) + timedelta(days=extended_days // 10)
+        end = to_datetime(end) + timedelta(days=max(1, extended_days // 10))
 
-        # Get folder path
         if interval == Interval.DAILY:
             folder_path: Path = self.daily_path
         elif interval == Interval.MINUTE:
@@ -181,71 +163,78 @@ class AlphaLab:
             logger.error(f"Unsupported interval {interval.value}")
             return None
 
-        # Read data for each symbol
-        dfs: list = []
+        dfs: list[pl.DataFrame] = []
 
         for vt_symbol in vt_symbols:
-            # Check if file exists
             file_path: Path = folder_path.joinpath(f"{vt_symbol}.parquet")
             if not file_path.exists():
                 logger.error(f"File {file_path} does not exist")
                 continue
 
-            # Open file
             df: pl.DataFrame = pl.read_parquet(file_path)
-
-            # Filter by date range
             df = df.filter((pl.col("datetime") >= start) & (pl.col("datetime") <= end))
-
-            # Specify data types
-            df = df.with_columns(
-                pl.col("open"),
-                pl.col("high"),
-                pl.col("low"),
-                pl.col("close"),
-                pl.col("volume"),
-                pl.col("turnover"),
-                pl.col("open_interest"),
-                (pl.col("turnover") / pl.col("volume")).alias("vwap")
-            )
-
-            # Check for empty data
             if df.is_empty():
                 continue
 
-            # Normalize prices
-            close_0: float = df.select(pl.col("close")).item(0, 0)
+            df = df.with_columns([
+                pl.col("open").cast(pl.Float64),
+                pl.col("high").cast(pl.Float64),
+                pl.col("low").cast(pl.Float64),
+                pl.col("close").cast(pl.Float64),
+                pl.col("volume").cast(pl.Float64),
+                pl.col("turnover").cast(pl.Float64),
+                pl.col("open_interest").cast(pl.Float64),
+                pl.when(pl.col("volume").abs() > 1e-12)
+                .then(pl.col("turnover") / pl.col("volume"))
+                .otherwise(None)
+                .alias("vwap"),
+            ])
 
-            df = df.with_columns(
+            close_0: float = float(df.select(pl.col("close")).item(0, 0))
+            if abs(close_0) <= 1e-12:
+                logger.warning(f"Skip {vt_symbol} because the first close price is zero")
+                continue
+
+            df = df.with_columns([
                 (pl.col("open") / close_0).alias("open"),
                 (pl.col("high") / close_0).alias("high"),
                 (pl.col("low") / close_0).alias("low"),
                 (pl.col("close") / close_0).alias("close"),
+            ])
+
+            numeric_columns: list[str] = df.columns[1:]
+            numeric_exprs = [
+                pl.when(pl.col(col).is_infinite()).then(None).otherwise(pl.col(col)).alias(col)
+                for col in numeric_columns
+            ]
+            df = df.with_columns(numeric_exprs)
+
+            mask: pl.Series = (
+                df.select([
+                    pl.col(col).fill_null(0.0).fill_nan(0.0).alias(col)
+                    for col in numeric_columns
+                ]).sum_horizontal() == 0
             )
 
-            # Convert zeros to NaN for suspended trading days
-            numeric_columns: list = df.columns[1:]                              # Extract numeric columns
+            df = df.with_columns([
+                pl.when(mask).then(float("nan")).otherwise(pl.col(col)).alias(col)
+                for col in numeric_columns
+            ])
 
-            mask: pl.Series = df[numeric_columns].sum_horizontal() == 0         # Sum by row, if 0 then suspended
-
-            df = df.with_columns(                                               # Convert suspended day values to NaN
-                [pl.when(mask).then(float("nan")).otherwise(pl.col(col)).alias(col) for col in numeric_columns]
-            )
-
-            # Add symbol column
             df = df.with_columns(pl.lit(vt_symbol).alias("vt_symbol"))
-
-            # Cache in list
             dfs.append(df)
 
-        # Concatenate results
+        if not dfs:
+            logger.error("No available bar data after loading and preprocessing")
+            return None
+
         result_df: pl.DataFrame = pl.concat(dfs)
         return result_df
 
     def save_component_data(
         self,
         index_symbol: str,
-        index_components: dict[str, list[str]]
+        index_components: dict[str, list[str]],
     ) -> None:
         """Save index component data"""
         file_path: Path = self.component_path.joinpath(f"{index_symbol}")
@@ -253,12 +242,12 @@ class AlphaLab:
         with shelve.open(str(file_path)) as db:
             db.update(index_components)
 
-    @lru_cache      # noqa
+    @lru_cache
     def load_component_data(
         self,
         index_symbol: str,
         start: datetime | str,
-        end: datetime | str
+        end: datetime | str,
     ) -> dict[datetime, list[str]]:
         """Load index component data as DataFrame"""
         file_path: Path = self.component_path.joinpath(f"{index_symbol}")
@@ -282,17 +271,16 @@ class AlphaLab:
         self,
         index_symbol: str,
         start: datetime | str,
-        end: datetime | str
+        end: datetime | str,
     ) -> list[str]:
         """Collect index component symbols"""
         index_components: dict[datetime, list[str]] = self.load_component_data(
             index_symbol,
             start,
-            end
+            end,
         )
 
         component_symbols: set[str] = set()
-
         for vt_symbols in index_components.values():
             component_symbols.update(vt_symbols)
 
@@ -302,37 +290,30 @@ class AlphaLab:
         self,
         index_symbol: str,
         start: datetime | str,
-        end: datetime | str
+        end: datetime | str,
     ) -> dict[str, list[tuple[datetime, datetime]]]:
         """Collect index component duration filters"""
         index_components: dict[datetime, list[str]] = self.load_component_data(
             index_symbol,
             start,
-            end
+            end,
         )
 
-        # Get all trading dates and sort
         trading_dates: list[datetime] = sorted(index_components.keys())
-
-        # Initialize component duration dictionary
         component_filters: dict[str, list[tuple[datetime, datetime]]] = defaultdict(list)
 
-        # Get all component symbols
         all_symbols: set[str] = set()
         for vt_symbols in index_components.values():
             all_symbols.update(vt_symbols)
 
-        # Iterate through each component to identify its duration in the index
         for vt_symbol in all_symbols:
             period_start: datetime | None = None
             period_end: datetime | None = None
 
-            # Iterate through each trading day to identify continuous holding periods
             for trading_date in trading_dates:
                 if vt_symbol in index_components[trading_date]:
                     if period_start is None:
                         period_start = trading_date
-
                     period_end = trading_date
                 else:
                     if period_start and period_end:
@@ -340,7 +321,6 @@ class AlphaLab:
                         period_start = None
                         period_end = None
 
-            # Handle the last holding period
             if period_start and period_end:
                 component_filters[vt_symbol].append((period_start, period_end))
 
@@ -352,7 +332,7 @@ class AlphaLab:
         long_rate: float,
         short_rate: float,
         size: float,
-        pricetick: float
+        pricetick: float,
     ) -> None:
         """Add contract information"""
         contracts: dict = {}
@@ -365,7 +345,7 @@ class AlphaLab:
             "long_rate": long_rate,
             "short_rate": short_rate,
             "size": size,
-            "pricetick": pricetick
+            "pricetick": pricetick,
         }
 
         with open(self.contract_path, mode="w+", encoding="UTF-8") as f:
@@ -373,7 +353,7 @@ class AlphaLab:
                 contracts,
                 f,
                 indent=4,
-                ensure_ascii=False
+                ensure_ascii=False,
             )
 
     def load_contract_setttings(self) -> dict:
@@ -453,7 +433,6 @@ class AlphaLab:
     def save_signal(self, name: str, signal: pl.DataFrame) -> None:
         """Save signal"""
         file_path: Path = self.signal_path.joinpath(f"{name}.parquet")
-
         signal.write_parquet(file_path)
 
     def load_signal(self, name: str) -> pl.DataFrame | None:

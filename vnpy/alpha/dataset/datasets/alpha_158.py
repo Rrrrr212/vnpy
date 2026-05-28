@@ -56,7 +56,6 @@ def _drop_invalid_labels(df: pl.DataFrame) -> pl.DataFrame:
 
 
 class Alpha158(AlphaDataset):
-    """158 basic factors from Qlib"""
 
     def __init__(
         self,

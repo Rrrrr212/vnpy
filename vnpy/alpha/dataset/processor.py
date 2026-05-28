@@ -79,7 +79,6 @@ def process_cs_fill_na(df: pl.DataFrame, names: list[str] | None = None) -> pl.D
     if not names:
         return df
 
-    filled_df = df
     medians_df = df.select([
         pl.col(name).median().alias(name)
         for name in names
@@ -101,7 +100,7 @@ def process_cs_fill_na(df: pl.DataFrame, names: list[str] | None = None) -> pl.D
         )
         expressions.append(expr)
 
-    filled_df = filled_df.with_columns(expressions)
+    filled_df = df.with_columns(expressions)
     return filled_df
 
 

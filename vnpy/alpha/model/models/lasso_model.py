@@ -8,7 +8,6 @@ from vnpy.alpha.model import AlphaModel
 
 
 class LassoModel(AlphaModel):
-    """Lasso regression model with robust feature sanitization."""
 
     def __init__(
         self,
@@ -106,34 +105,38 @@ class LassoModel(AlphaModel):
         if valid_df.height:
             X_valid = valid_df.select(self.feature_names).to_numpy()
             y_valid = np.asarray(valid_df["label"], dtype=np.float64)
+
             valid_mask = np.isfinite(y_valid)
-            X_valid = X_valid[valid_mask]
-            y_valid = y_valid[valid_mask]
-            if X_valid.size and y_valid.size:
-                X_valid = self._transform(X_valid)
+            if valid_mask.any():
+                X_valid = self._transform(X_valid[valid_mask])
                 valid_pred = self.model.predict(X_valid)
-                valid_mse = float(np.mean((valid_pred - y_valid) ** 2))
-                logger.info(f"LASSO验证完成: valid_mse={valid_mse:.6f}")
+                valid_mse = float(np.mean((valid_pred - y_valid[valid_mask]) ** 2))
+                logger.info(f"LASSO验证集: valid_mse={valid_mse:.6f}")
 
     def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
         if not self.fitted:
             raise ValueError("Model has not been trained yet!")
 
         df = self._extract_frame(dataset, segment, infer=True)
-        X = df.select(self.feature_names).to_numpy()
-        X = self._transform(X)
-        return self.model.predict(X)
+        data: np.ndarray = df.select(self.feature_names).to_numpy()
+        data = self._transform(data)
+
+        result: np.ndarray = self.model.predict(data)
+        return result
 
     def detail(self) -> None:
         if not self.fitted:
-            logger.info("LASSO模型尚未训练")
+            logger.info("模型尚未训练，无法显示详细信息")
             return
 
         coef: np.ndarray = self.model.coef_
+
         data: list[tuple[str, float]] = list(zip(self.feature_names, coef, strict=False))
-        data = [item for item in data if round(item[1], 6) != 0]
-        data.sort(key=lambda item: abs(item[1]), reverse=True)
+
+        data = [x for x in data if x[1]]
+
+        data.sort(key=lambda x: abs(x[1]), reverse=True)
+
+        data = [x for x in data if round(x[1], 6) != 0]
 
         logger.info(f"LASSO模型特征总数量: {len(data)}")
-        for name, value in data[:20]:
-            logger.info(f"{name}: {value:.6f}")

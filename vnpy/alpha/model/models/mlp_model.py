@@ -19,72 +19,78 @@ from vnpy.alpha import (
 
 
 class MlpModel(AlphaModel):
-    """Multi-layer perceptron regression model with stable preprocessing."""
 
     def __init__(
         self,
-        input_size: int | None = None,
-        hidden_sizes: tuple[int, ...] = (256, 128),
+        input_size: int = 158,
+        hidden_sizes: tuple[int, ...] = (256,),
         lr: float = 0.001,
-        n_epochs: int = 300,
-        batch_size: int = 2000,
+        n_epochs: int = 200,
+        batch_size: int = 512,
         early_stop_rounds: int = 50,
-        eval_steps: int = 20,
-        dropout: float = 0.1,
-        weight_decay: float = 0.0,
+        eval_steps: int = 5,
         device: str = "cpu",
-        seed: int | None = 42,
+        optimizer: str = "adam",
+        weight_decay: float = 0.0,
+        seed: int | None = None,
     ) -> None:
-        self.input_size = input_size
-        self.hidden_sizes = hidden_sizes
-        self.lr = lr
-        self.n_epochs = n_epochs
-        self.batch_size = batch_size
-        self.early_stop_rounds = early_stop_rounds
-        self.eval_steps = eval_steps
-        self.dropout = dropout
-        self.weight_decay = weight_decay
-        self.seed = seed
-        self.device = device if device != "cuda" or torch.cuda.is_available() else "cpu"
-
+        self.input_size: int = input_size
+        self.hidden_sizes: tuple[int, ...] = hidden_sizes
+        self.lr: float = lr
+        self.n_epochs: int = n_epochs
+        self.batch_size: int = batch_size
+        self.early_stop_rounds: int = early_stop_rounds
+        self.eval_steps: int = eval_steps
+        self.device: str = device
         self.fitted: bool = False
         self.feature_names: list[str] = []
-        self.feature_mean: np.ndarray | None = None
-        self.feature_std: np.ndarray | None = None
         self.best_step: int | None = None
 
         if seed is not None:
             np.random.seed(seed)
             torch.manual_seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
 
         self._scorer = mean_squared_error
 
-    def _sanitize_features(self, X: np.ndarray, fit: bool = False) -> np.ndarray:
+        self.model: nn.Module = MlpNetwork(
+            input_size=input_size,
+            hidden_sizes=hidden_sizes,
+        )
+
+        self.model = self.model.to(device)
+
+        optimizer_name = optimizer.lower()
+        if optimizer_name == "adam":
+            self.optimizer: optim.Optimizer = optim.Adam(
+                self.model.parameters(),
+                lr=lr,
+                weight_decay=weight_decay
+            )
+        elif optimizer_name == "sgd":
+            self.optimizer = optim.SGD(
+                self.model.parameters(),
+                lr=lr,
+                weight_decay=weight_decay
+            )
+        else:
+            raise NotImplementedError(f"optimizer {optimizer} is not supported!")
+
+        self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
+            self.optimizer,
+            mode="min",
+            factor=0.5,
+            patience=10,
+            threshold=0.0001,
+            threshold_mode="rel",
+            cooldown=0,
+            min_lr=0.00001,
+            eps=1e-08,
+        )
+
+    def _sanitize_numpy(self, X: np.ndarray) -> np.ndarray:
         X = np.asarray(X, dtype=np.float64)
-
-        if fit:
-            finite_mask = np.isfinite(X)
-            valid_columns = finite_mask.any(axis=0)
-            if not valid_columns.any():
-                raise ValueError("No valid finite features available for MLP training")
-
-            X = X[:, valid_columns]
-            feature_names = np.array(self.feature_names)
-            self.feature_names = list(feature_names[valid_columns])
-
-            self.feature_mean = np.nanmean(X, axis=0)
-            self.feature_mean = np.where(np.isfinite(self.feature_mean), self.feature_mean, 0.0)
-            self.feature_std = np.nanstd(X, axis=0)
-            self.feature_std = np.where(np.isfinite(self.feature_std) & (self.feature_std > 1e-12), self.feature_std, 1.0)
-
-            if self.input_size is None:
-                self.input_size = X.shape[1]
-
-        X = np.where(np.isfinite(X), X, self.feature_mean)
-        X = np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
-        return X
+        X = np.where(np.isfinite(X), X, 0.0)
+        return np.clip(X, -10.0, 10.0)
 
     def fit(
         self,
@@ -101,49 +107,22 @@ class MlpModel(AlphaModel):
             df = df.sort(["datetime", "vt_symbol"])
 
             features = df.select(df.columns[2: -1]).to_numpy()
-            labels = np.array(df["label"])
-
-            if segment == Segment.TRAIN:
-                self.feature_names = list(df.columns[2:-1])
-                features = self._sanitize_features(features, fit=True)
-            else:
-                features = self._sanitize_features(features, fit=False)
-
+            features = self._sanitize_numpy(features)
+            labels = np.asarray(df["label"], dtype=np.float64)
             label_mask = np.isfinite(labels)
             features = features[label_mask]
             labels = labels[label_mask]
+
+            if features.size == 0 or labels.size == 0:
+                raise ValueError(f"No valid data in segment {segment.name} after sanitization")
 
             train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
             train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
 
             evaluation_results[segment] = []
 
-        if self.input_size is None:
-            self.input_size = len(self.feature_names)
-
-        self.model: nn.Module = MlpNetwork(
-            input_size=self.input_size,
-            hidden_sizes=self.hidden_sizes,
-        )
-        self.model = self.model.to(self.device)
-
-        self.optimizer: optim.Optimizer = optim.Adam(
-            self.model.parameters(),
-            lr=self.lr,
-            weight_decay=self.weight_decay
-        )
-
-        self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
-            self.optimizer,
-            mode="min",
-            factor=0.5,
-            patience=10,
-            threshold=0.0001,
-            threshold_mode="rel",
-            cooldown=0,
-            min_lr=0.00001,
-            eps=1e-08,
-        )
+        df = dataset.fetch_learn(Segment.TRAIN)
+        self.feature_names = df.columns[2:-1]
 
         early_stop_count: int = 0
         train_loss: float = 0
@@ -169,7 +148,6 @@ class MlpModel(AlphaModel):
                     early_stop_count,
                     best_valid_score
                 )
-                train_loss = 0.0
 
         self.fitted = True
 
@@ -185,14 +163,14 @@ class MlpModel(AlphaModel):
         self.model.train()
         self.optimizer.zero_grad()
 
-        batch_indices = np.random.choice(train_samples, self.batch_size, replace=True)
+        batch_indices = np.random.choice(train_samples, min(self.batch_size, train_samples), replace=False)
+
         batch_features = train_valid_data["x"][Segment.TRAIN][batch_indices]
         batch_labels = train_valid_data["y"][Segment.TRAIN][batch_indices]
 
         predictions = self.model(batch_features)
         cur_loss = self._loss_fn(predictions, batch_labels)
         cur_loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=5.0)
 
         self.optimizer.step()
         batch_loss.update(cur_loss.item())
@@ -267,10 +245,14 @@ class MlpModel(AlphaModel):
         df: pl.DataFrame = dataset.fetch_infer(segment)
         df = df.sort(["datetime", "vt_symbol"])
 
-        data: np.ndarray = df.select(self.feature_names).to_numpy()
-        data = self._sanitize_features(data, fit=False)
+        data: np.ndarray = df.select(df.columns[2: -1]).to_numpy()
+        data = self._sanitize_numpy(data)
 
         return cast(np.ndarray, self._predict_batch(torch.Tensor(data)))
+
+    def _check_tensor_nan(self, tensor: torch.Tensor, name: str) -> None:
+        if torch.isnan(tensor).any():
+            logger.warning(f"NaN values detected: {name}")
 
     def detail(self) -> pd.DataFrame | None:
         if not self.fitted:
@@ -298,10 +280,10 @@ class MlpModel(AlphaModel):
         base_pred = self.model(test_data).detach()
 
         for i, feature_name in enumerate(self.feature_names):
-            perturbed = test_data.clone()
-            perturbed[:, i] = 0.0
-            perturbed_pred = self.model(perturbed).detach()
-            importance = float(torch.mean(torch.abs(base_pred - perturbed_pred)).cpu())
+            perturbed_data = test_data.clone()
+            perturbed_data[:, i] += 0.1
+            pert_pred = self.model(perturbed_data).detach()
+            importance = float(torch.mean(torch.abs(pert_pred - base_pred)).cpu().numpy())
             importance_dict[feature_name] = importance
 
         df: pd.DataFrame = pd.DataFrame({
@@ -338,7 +320,7 @@ class MlpNetwork(nn.Module):
         self,
         input_size: int,
         output_size: int = 1,
-        hidden_sizes: tuple[int] = (256,),
+        hidden_sizes: tuple[int, ...] = (256,),
         activation: str = "LeakyReLU"
     ) -> None:
         super().__init__()
@@ -361,6 +343,7 @@ class MlpNetwork(nn.Module):
         ])
 
         self.network = nn.ModuleList(layers)
+
         self._initialize_weights()
 
     def _get_activation(self, name: str) -> nn.Module:

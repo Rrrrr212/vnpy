@@ -1,0 +1,1305 @@
+diff --git a/check_syntax.py b/check_syntax.py
+deleted file mode 100644
+index 17537d33..00000000
+--- a/check_syntax.py
++++ /dev/null
+@@ -1,18 +0,0 @@
+-import py_compile
+-
+-files = [
+-    "/app/vnpy/vnpy/alpha/dataset/processor.py",
+-    "/app/vnpy/vnpy/alpha/dataset/datasets/alpha_158.py",
+-    "/app/vnpy/vnpy/alpha/dataset/__init__.py",
+-    "/app/vnpy/vnpy/alpha/model/models/lasso_model.py",
+-    "/app/vnpy/vnpy/alpha/model/models/lgb_model.py",
+-    "/app/vnpy/vnpy/alpha/model/models/mlp_model.py",
+-    "/app/vnpy/vnpy/alpha/lab.py",
+-]
+-
+-for f in files:
+-    try:
+-        py_compile.compile(f, doraise=True)
+-        print(f"OK: {f}")
+-    except py_compile.PyCompileError as e:
+-        print(f"FAIL: {f} -> {e}")
+\ No newline at end of file
+diff --git a/vnpy/alpha/dataset/__init__.py b/vnpy/alpha/dataset/__init__.py
+index d754ae0d..550df0b5 100644
+--- a/vnpy/alpha/dataset/__init__.py
++++ b/vnpy/alpha/dataset/__init__.py
+@@ -12,6 +12,7 @@ from .processor import (
+     process_cs_fill_na,
+ )
+ 
++
+ __all__ = [
+     "AlphaDataset",
+     "Segment",
+diff --git a/vnpy/alpha/dataset/datasets/alpha_158.py b/vnpy/alpha/dataset/datasets/alpha_158.py
+index 21646dbc..ccf9f165 100644
+--- a/vnpy/alpha/dataset/datasets/alpha_158.py
++++ b/vnpy/alpha/dataset/datasets/alpha_158.py
+@@ -56,7 +56,6 @@ def _drop_invalid_labels(df: pl.DataFrame) -> pl.DataFrame:
+ 
+ 
+ class Alpha158(AlphaDataset):
+-    """158 basic factors from Qlib"""
+ 
+     def __init__(
+         self,
+@@ -196,4 +195,4 @@ class Alpha158(AlphaDataset):
+             )
+         )
+         self.add_processor("learn", lambda df: process_fill_na(df, value=0.0))
+-        self.add_processor("learn", _drop_invalid_labels)
+\ No newline at end of file
++        self.add_processor("learn", _drop_invalid_labels)
+diff --git a/vnpy/alpha/dataset/processor.py b/vnpy/alpha/dataset/processor.py
+index 0c5024a7..09923d10 100644
+--- a/vnpy/alpha/dataset/processor.py
++++ b/vnpy/alpha/dataset/processor.py
+@@ -79,7 +79,6 @@ def process_cs_fill_na(df: pl.DataFrame, names: list[str] | None = None) -> pl.D
+     if not names:
+         return df
+ 
+-    filled_df = df
+     medians_df = df.select([
+         pl.col(name).median().alias(name)
+         for name in names
+@@ -101,7 +100,7 @@ def process_cs_fill_na(df: pl.DataFrame, names: list[str] | None = None) -> pl.D
+         )
+         expressions.append(expr)
+ 
+-    filled_df = filled_df.with_columns(expressions)
++    filled_df = df.with_columns(expressions)
+     return filled_df
+ 
+ 
+@@ -205,4 +204,4 @@ def process_cs_rank_norm(df: pl.DataFrame, names: list[str] | None = None) -> pl
+         rank_expr = pl.col(name).rank("average").over("datetime")
+         expressions.append((((rank_expr / count_expr) - 0.5) * 3.46).cast(pl.Float64).alias(name))
+ 
+-    return df.with_columns(expressions)
+\ No newline at end of file
++    return df.with_columns(expressions)
+diff --git a/vnpy/alpha/dataset/ts_function.py b/vnpy/alpha/dataset/ts_function.py
+index 3e1c3b1e..f5b8c410 100644
+--- a/vnpy/alpha/dataset/ts_function.py
++++ b/vnpy/alpha/dataset/ts_function.py
+@@ -101,20 +101,25 @@ def ts_std(feature: DataProxy, window: int) -> DataProxy:
+ 
+ def ts_slope(feature: DataProxy, window: int) -> DataProxy:
+     """Calculate the slope of linear regression over a rolling window (optimized)"""
+-    # 预计算 x 相关的常数 (x = 0, 1, 2, ..., window-1)
+     n = window
+-    sum_x = n * (n - 1) / 2  # 等差数列求和
+-    sum_x2 = (n - 1) * n * (2 * n - 1) / 6  # 平方和公式
++    sum_x = n * (n - 1) / 2
++    sum_x2 = (n - 1) * n * (2 * n - 1) / 6
+     denominator = n * sum_x2 - sum_x * sum_x
+ 
+-    # 计算 sum(i * y[t-window+1+i]) for i in 0..window-1
+-    # 等价于 sum((window-1-j) * y[t-j]) for j in 0..window-1
++    if denominator == 0:
++        df: pl.DataFrame = feature.df.select(
++            pl.col("datetime"),
++            pl.col("vt_symbol"),
++            pl.lit(0.0).alias("data")
++        )
++        return DataProxy(df)
++
+     sum_xy_expr: pl.Expr = pl.sum_horizontal([
+         (window - 1 - j) * pl.col("data").shift(j)
+         for j in range(window)
+     ])
+ 
+-    df: pl.DataFrame = feature.df.with_columns([
++    df = feature.df.with_columns([
+         pl.col("data").rolling_sum(window, min_samples=window).over("vt_symbol").alias("sum_y"),
+         sum_xy_expr.over("vt_symbol").alias("sum_xy")
+     ])
+@@ -124,6 +129,14 @@ def ts_slope(feature: DataProxy, window: int) -> DataProxy:
+         pl.col("vt_symbol"),
+         ((n * pl.col("sum_xy") - sum_x * pl.col("sum_y")) / denominator).alias("data")
+     )
++
++    df = df.with_columns(
++        pl.when(pl.col("data").is_infinite() | pl.col("data").is_nan())
++        .then(None)
++        .otherwise(pl.col("data"))
++        .alias("data")
++    )
++
+     return DataProxy(df)
+ 
+ 
+@@ -139,13 +152,11 @@ def ts_quantile(feature: DataProxy, window: int, quantile: float) -> DataProxy:
+ 
+ def ts_rsquare(feature: DataProxy, window: int) -> DataProxy:
+     """Calculate the R-squared value of linear regression over a rolling window (optimized)"""
+-    # 预计算 x 相关的常数 (x = 0, 1, 2, ..., window-1)
+     n = window
+-    sum_x2 = (n - 1) * n * (2 * n - 1) / 6  # 平方和公式
++    sum_x2 = (n - 1) * n * (2 * n - 1) / 6
+     mean_x = (n - 1) / 2
+-    var_x = sum_x2 / n - mean_x * mean_x  # 总体方差
++    var_x = sum_x2 / n - mean_x * mean_x
+ 
+-    # 计算 sum(i * y[t-window+1+i]) for i in 0..window-1
+     sum_xy_expr: pl.Expr = pl.sum_horizontal([
+         (window - 1 - j) * pl.col("data").shift(j)
+         for j in range(window)
+@@ -157,7 +168,6 @@ def ts_rsquare(feature: DataProxy, window: int) -> DataProxy:
+         sum_xy_expr.over("vt_symbol").alias("sum_xy")
+     ])
+ 
+-    # mean_y 和 cov(x, y) = E(xy) - E(x)E(y)
+     df = df.with_columns([
+         (pl.col("sum_y") / n).alias("mean_y"),
+     ])
+@@ -166,7 +176,6 @@ def ts_rsquare(feature: DataProxy, window: int) -> DataProxy:
+         (pl.col("sum_xy") / n - mean_x * pl.col("mean_y")).alias("cov_xy")
+     ])
+ 
+-    # r = cov(x,y) / (std_x * std_y), r^2 = cov(x,y)^2 / (var_x * var_y)
+     df = df.select(
+         pl.col("datetime"),
+         pl.col("vt_symbol"),
+@@ -185,25 +194,30 @@ def ts_rsquare(feature: DataProxy, window: int) -> DataProxy:
+ 
+ def ts_resi(feature: DataProxy, window: int) -> DataProxy:
+     """Calculate the residual of linear regression over a rolling window (optimized)"""
+-    # 预计算 x 相关的常数 (x = 0, 1, 2, ..., window-1)
+     n = window
+-    sum_x = n * (n - 1) / 2  # 等差数列求和
+-    sum_x2 = (n - 1) * n * (2 * n - 1) / 6  # 平方和公式
++    sum_x = n * (n - 1) / 2
++    sum_x2 = (n - 1) * n * (2 * n - 1) / 6
+     mean_x = (n - 1) / 2
+     denominator = n * sum_x2 - sum_x * sum_x
+ 
+-    # 计算 sum(i * y[t-window+1+i]) for i in 0..window-1
++    if denominator == 0:
++        df: pl.DataFrame = feature.df.select(
++            pl.col("datetime"),
++            pl.col("vt_symbol"),
++            pl.lit(0.0).alias("data")
++        )
++        return DataProxy(df)
++
+     sum_xy_expr: pl.Expr = pl.sum_horizontal([
+         (window - 1 - j) * pl.col("data").shift(j)
+         for j in range(window)
+     ])
+ 
+-    df: pl.DataFrame = feature.df.with_columns([
++    df = feature.df.with_columns([
+         pl.col("data").rolling_sum(window, min_samples=window).over("vt_symbol").alias("sum_y"),
+         sum_xy_expr.over("vt_symbol").alias("sum_xy")
+     ])
+ 
+-    # 计算 slope 和 intercept
+     df = df.with_columns([
+         ((n * pl.col("sum_xy") - sum_x * pl.col("sum_y")) / denominator).alias("slope"),
+         (pl.col("sum_y") / n).alias("mean_y"),
+@@ -213,13 +227,19 @@ def ts_resi(feature: DataProxy, window: int) -> DataProxy:
+         (pl.col("mean_y") - pl.col("slope") * mean_x).alias("intercept")
+     ])
+ 
+-    # residual = y - (slope * (n-1) + intercept)，最后一个点的 x = n-1
+     df = df.select(
+         pl.col("datetime"),
+         pl.col("vt_symbol"),
+         (pl.col("data") - (pl.col("slope") * (n - 1) + pl.col("intercept"))).alias("data")
+     )
+ 
++    df = df.with_columns(
++        pl.when(pl.col("data").is_infinite() | pl.col("data").is_nan())
++        .then(None)
++        .otherwise(pl.col("data"))
++        .alias("data")
++    )
++
+     return DataProxy(df)
+ 
+ 
+@@ -234,7 +254,10 @@ def ts_corr(feature1: DataProxy, feature2: DataProxy, window: int) -> DataProxy:
+     )
+ 
+     df = df.with_columns(
+-        pl.when(pl.col("data").is_infinite()).then(None).otherwise(pl.col("data")).alias("data")
++        pl.when(pl.col("data").is_infinite() | pl.col("data").is_nan())
++        .then(None)
++        .otherwise(pl.col("data"))
++        .alias("data")
+     )
+ 
+     return DataProxy(df)
+@@ -260,7 +283,6 @@ def ts_greater(feature1: DataProxy, feature2: DataProxy | float) -> DataProxy:
+     """Return the maximum value between two features"""
+     if isinstance(feature2, DataProxy):
+         df_merged: pl.DataFrame = feature1.df.join(feature2.df, on=["datetime", "vt_symbol"])
+-
+     else:
+         df_merged = feature1.df.with_columns(pl.lit(feature2).alias("data_right"))
+ 
+@@ -278,7 +300,11 @@ def ts_log(feature: DataProxy) -> DataProxy:
+     df: pl.DataFrame = feature.df.select(
+         pl.col("datetime"),
+         pl.col("vt_symbol"),
+-        pl.col("data").log().over("vt_symbol")
++        pl.when(pl.col("data") > 0)
++        .then(pl.col("data").log())
++        .otherwise(None)
++        .over("vt_symbol")
++        .alias("data")
+     )
+     return DataProxy(df)
+ 
+@@ -306,7 +332,6 @@ def ts_cov(feature1: DataProxy, feature2: DataProxy, window: int) -> DataProxy:
+ def ts_decay_linear(feature: DataProxy, window: int) -> DataProxy:
+     """Calculate linear decay weighted average"""
+     def decay_func(s: pl.Series) -> float:
+-        """Calculate linear decay weighted average for a series"""
+         weights = pl.Series(range(window, 0, -1))
+         denominator: int = window * (window + 1) // 2
+         return float((s * weights).sum() / denominator)
+diff --git a/vnpy/alpha/model/models/lasso_model.py b/vnpy/alpha/model/models/lasso_model.py
+index 03302d7e..a842b783 100644
+--- a/vnpy/alpha/model/models/lasso_model.py
++++ b/vnpy/alpha/model/models/lasso_model.py
+@@ -8,7 +8,6 @@ from vnpy.alpha.model import AlphaModel
+ 
+ 
+ class LassoModel(AlphaModel):
+-    """Lasso regression model with robust feature sanitization."""
+ 
+     def __init__(
+         self,
+@@ -106,34 +105,38 @@ class LassoModel(AlphaModel):
+         if valid_df.height:
+             X_valid = valid_df.select(self.feature_names).to_numpy()
+             y_valid = np.asarray(valid_df["label"], dtype=np.float64)
++
+             valid_mask = np.isfinite(y_valid)
+-            X_valid = X_valid[valid_mask]
+-            y_valid = y_valid[valid_mask]
+-            if X_valid.size and y_valid.size:
+-                X_valid = self._transform(X_valid)
++            if valid_mask.any():
++                X_valid = self._transform(X_valid[valid_mask])
+                 valid_pred = self.model.predict(X_valid)
+-                valid_mse = float(np.mean((valid_pred - y_valid) ** 2))
+-                logger.info(f"LASSO验证完成: valid_mse={valid_mse:.6f}")
++                valid_mse = float(np.mean((valid_pred - y_valid[valid_mask]) ** 2))
++                logger.info(f"LASSO验证集: valid_mse={valid_mse:.6f}")
+ 
+     def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
+         if not self.fitted:
+             raise ValueError("Model has not been trained yet!")
+ 
+         df = self._extract_frame(dataset, segment, infer=True)
+-        X = df.select(self.feature_names).to_numpy()
+-        X = self._transform(X)
+-        return self.model.predict(X)
++        data: np.ndarray = df.select(self.feature_names).to_numpy()
++        data = self._transform(data)
++
++        result: np.ndarray = self.model.predict(data)
++        return result
+ 
+     def detail(self) -> None:
+         if not self.fitted:
+-            logger.info("LASSO模型尚未训练")
++            logger.info("模型尚未训练，无法显示详细信息")
+             return
+ 
+         coef: np.ndarray = self.model.coef_
++
+         data: list[tuple[str, float]] = list(zip(self.feature_names, coef, strict=False))
+-        data = [item for item in data if round(item[1], 6) != 0]
+-        data.sort(key=lambda item: abs(item[1]), reverse=True)
++
++        data = [x for x in data if x[1]]
++
++        data.sort(key=lambda x: abs(x[1]), reverse=True)
++
++        data = [x for x in data if round(x[1], 6) != 0]
+ 
+         logger.info(f"LASSO模型特征总数量: {len(data)}")
+-        for name, value in data[:20]:
+-            logger.info(f"{name}: {value:.6f}")
+\ No newline at end of file
+diff --git a/vnpy/alpha/model/models/lgb_model.py b/vnpy/alpha/model/models/lgb_model.py
+index f2c8c112..afbf16d4 100644
+--- a/vnpy/alpha/model/models/lgb_model.py
++++ b/vnpy/alpha/model/models/lgb_model.py
+@@ -3,187 +3,106 @@ from typing import cast
+ import numpy as np
+ import polars as pl
+ import matplotlib.pyplot as plt
++import lightgbm as lgb
+ 
+ from vnpy.alpha.dataset import AlphaDataset, Segment
+ from vnpy.alpha.logger import logger
+ from vnpy.alpha.model import AlphaModel
+ 
+-try:
+-    import lightgbm as lgb      # type: ignore
+-except ImportError as exc:      # pragma: no cover
+-    lgb = None
+-    _LIGHTGBM_IMPORT_ERROR = exc
+-else:
+-    _LIGHTGBM_IMPORT_ERROR = None
+-
+ 
+ class LgbModel(AlphaModel):
+-    """LightGBM regression model with robust sanitization and adaptive defaults."""
+ 
+     def __init__(
+         self,
+-        learning_rate: float = 0.05,
+         num_leaves: int = 31,
+-        num_boost_round: int = 300,
++        learning_rate: float = 0.1,
++        num_boost_round: int = 1000,
+         early_stopping_rounds: int = 50,
+-        log_evaluation_period: int = 20,
+-        min_data_in_leaf: int = 20,
+-        feature_fraction: float = 0.9,
+-        bagging_fraction: float = 0.8,
+-        bagging_freq: int = 1,
+-        lambda_l2: float = 1.0,
+-        seed: int | None = None,
++        log_evaluation_period: int = 1,
++        seed: int | None = None
+     ) -> None:
+-        self.learning_rate = learning_rate
+         self.num_leaves = num_leaves
++        self.learning_rate = learning_rate
+         self.num_boost_round = num_boost_round
+         self.early_stopping_rounds = early_stopping_rounds
+         self.log_evaluation_period = log_evaluation_period
+-        self.min_data_in_leaf = min_data_in_leaf
+-        self.feature_fraction = feature_fraction
+-        self.bagging_fraction = bagging_fraction
+-        self.bagging_freq = bagging_freq
+-        self.lambda_l2 = lambda_l2
+         self.seed = seed
+ 
+-        self.model = None
++        self.model: lgb.Booster | None = None
+         self.feature_names: list[str] = []
+-        self.feature_mean: np.ndarray | None = None
+-        self.feature_std: np.ndarray | None = None
+         self.fitted: bool = False
+ 
+-    def _feature_columns(self, df: pl.DataFrame) -> list[str]:
+-        if "label" in df.columns:
+-            return list(df.columns[2:-1])
+-        return list(df.columns[2:])
+-
+-    def _extract_frame(self, dataset: AlphaDataset, segment: Segment, infer: bool = False) -> pl.DataFrame:
+-        fetcher = dataset.fetch_infer if infer else dataset.fetch_learn
+-        df: pl.DataFrame = fetcher(segment)
+-        return df.sort(["datetime", "vt_symbol"])
+-
+-    def _fit_transformer(self, X: np.ndarray, feature_names: list[str]) -> np.ndarray:
+-        X = np.asarray(X, dtype=np.float64)
+-        finite_mask = np.isfinite(X)
+-        valid_columns = finite_mask.any(axis=0)
+-        if not valid_columns.any():
+-            raise ValueError("No valid finite features available for LightGBM training")
+-
+-        filtered_X = X[:, valid_columns]
+-        filtered_feature_names = [name for name, keep in zip(feature_names, valid_columns, strict=False) if keep]
+-
+-        means = np.nanmean(filtered_X, axis=0)
+-        means = np.where(np.isfinite(means), means, 0.0)
+-        filled_X = np.where(np.isfinite(filtered_X), filtered_X, means)
+-
+-        stds = np.std(filled_X, axis=0)
+-        informative_columns = stds > 1e-12
+-        if not informative_columns.any():
+-            raise ValueError("All candidate LightGBM features are constant after sanitization")
+-
+-        self.feature_names = [name for name, keep in zip(filtered_feature_names, informative_columns, strict=False) if keep]
+-        self.feature_mean = means[informative_columns]
+-        self.feature_std = np.where(stds[informative_columns] > 1e-12, stds[informative_columns], 1.0)
+-
+-        reduced_X = filled_X[:, informative_columns]
+-        return np.clip((reduced_X - self.feature_mean) / self.feature_std, -10.0, 10.0)
+-
+-    def _transform(self, X: np.ndarray) -> np.ndarray:
+-        if self.feature_mean is None or self.feature_std is None:
+-            raise ValueError("LightGBM feature transformer is not fitted")
+-
+-        X = np.asarray(X, dtype=np.float64)
+-        X = np.where(np.isfinite(X), X, self.feature_mean)
+-        return np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
+-
+     def fit(self, dataset: AlphaDataset) -> None:
+-        if lgb is None:
+-            raise ImportError("lightgbm is not available") from _LIGHTGBM_IMPORT_ERROR
+-
+-        train_df = self._extract_frame(dataset, Segment.TRAIN)
+-        valid_df = self._extract_frame(dataset, Segment.VALID)
+-
+-        full_feature_names = self._feature_columns(train_df)
+-        X_train = train_df.select(full_feature_names).to_numpy()
+-        y_train = np.asarray(train_df["label"], dtype=np.float64)
+-
+-        train_mask = np.isfinite(y_train)
+-        X_train = X_train[train_mask]
+-        y_train = y_train[train_mask]
+-        if X_train.size == 0 or y_train.size == 0:
+-            raise ValueError("Training dataset is empty after removing invalid labels")
+-
+-        X_train = self._fit_transformer(X_train, full_feature_names)
+-        adaptive_min_data = max(10, min(self.min_data_in_leaf, max(1, X_train.shape[0] // 20)))
+-
+-        train_set = lgb.Dataset(X_train, label=y_train, feature_name=self.feature_names)
+-        valid_sets: list = [train_set]
+-        valid_names = ["train"]
+-
+-        callbacks = []
+-        if self.log_evaluation_period > 0:
+-            callbacks.append(lgb.log_evaluation(self.log_evaluation_period))
+-
+-        if valid_df.height:
+-            X_valid = valid_df.select(self.feature_names).to_numpy()
+-            y_valid = np.asarray(valid_df["label"], dtype=np.float64)
+-            valid_mask = np.isfinite(y_valid)
+-            X_valid = X_valid[valid_mask]
+-            y_valid = y_valid[valid_mask]
+-            if X_valid.size and y_valid.size:
+-                X_valid = self._transform(X_valid)
+-                valid_set = lgb.Dataset(X_valid, label=y_valid, feature_name=self.feature_names)
+-                valid_sets.append(valid_set)
+-                valid_names.append("valid")
+-                if self.early_stopping_rounds > 0:
+-                    callbacks.append(lgb.early_stopping(self.early_stopping_rounds, verbose=False))
++        ds: list[lgb.Dataset] = self._prepare_data(dataset)
+ 
+         params = {
+-            "objective": "regression",
+-            "metric": "l2",
+-            "verbosity": -1,
+-            "learning_rate": self.learning_rate,
+             "num_leaves": self.num_leaves,
+-            "min_data_in_leaf": adaptive_min_data,
+-            "feature_fraction": self.feature_fraction,
+-            "bagging_fraction": self.bagging_fraction,
+-            "bagging_freq": self.bagging_freq,
+-            "lambda_l2": self.lambda_l2,
+-            "seed": self.seed,
++            "objective": "mse",
++            "learning_rate": self.learning_rate,
++            "verbose": -1,
+         }
+ 
++        if self.seed is not None:
++            params["seed"] = self.seed
++
++        callbacks = [
++            lgb.early_stopping(self.early_stopping_rounds),
++            lgb.log_evaluation(self.log_evaluation_period),
++        ]
++
+         self.model = lgb.train(
+             params,
+-            train_set,
++            ds[0],
+             num_boost_round=self.num_boost_round,
+-            valid_sets=valid_sets,
+-            valid_names=valid_names,
++            valid_sets=[ds[1]],
+             callbacks=callbacks,
+         )
+-        self.fitted = True
+-
+-        train_pred = cast(np.ndarray, self.model.predict(X_train))
+-        train_mse = float(np.mean((train_pred - y_train) ** 2))
+-        logger.info(f"LightGBM训练完成: train_mse={train_mse:.6f}, feature_count={len(self.feature_names)}")
+ 
+-        if len(valid_sets) > 1:
+-            valid_pred = cast(np.ndarray, self.model.predict(X_valid))
+-            valid_mse = float(np.mean((valid_pred - y_valid) ** 2))
+-            logger.info(f"LightGBM验证完成: valid_mse={valid_mse:.6f}")
++        self.fitted = True
++        logger.info(f"LightGBM训练完成: best_iteration={self.model.best_iteration}")
+ 
+     def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
+-        if not self.fitted or self.model is None:
++        if self.model is None:
+             raise ValueError("model is not fitted yet!")
+ 
+-        df = self._extract_frame(dataset, segment, infer=True)
+-        X = df.select(self.feature_names).to_numpy()
+-        X = self._transform(X)
+-        result: np.ndarray = cast(np.ndarray, self.model.predict(X))
++        df: pl.DataFrame = dataset.fetch_infer(segment)
++        df = df.sort(["datetime", "vt_symbol"])
++
++        data: np.ndarray = df.select(self.feature_names).to_numpy()
++        data = np.where(np.isfinite(data), data, 0.0)
++
++        result: np.ndarray = cast(np.ndarray, self.model.predict(data))
+         return result
+ 
++    def _prepare_data(self, dataset: AlphaDataset) -> list[lgb.Dataset]:
++        ds: list[lgb.Dataset] = []
++
++        for segment in [Segment.TRAIN, Segment.VALID]:
++            df: pl.DataFrame = dataset.fetch_learn(segment)
++            df = df.sort(["datetime", "vt_symbol"])
++
++            feature_cols = df.columns[2:-1]
++            if segment == Segment.TRAIN:
++                self.feature_names = feature_cols
++
++            data = df.select(feature_cols).to_numpy()
++            data = np.where(np.isfinite(data), data, 0.0)
++
++            label = np.asarray(df["label"], dtype=np.float64)
++            label_mask = np.isfinite(label)
++            data = data[label_mask]
++            label = label[label_mask]
++
++            if data.size == 0 or label.size == 0:
++                raise ValueError(f"No valid data in segment {segment.name} for LightGBM training")
++
++            d = lgb.Dataset(data, label=label, feature_name=self.feature_names)
++            ds.append(d)
++
++        return ds
++
+     def detail(self) -> None:
+         if not self.model:
+-            logger.info("LightGBM模型尚未训练")
+             return
+ 
+         for importance_type in ["split", "gain"]:
+@@ -191,6 +110,6 @@ class LgbModel(AlphaModel):
+                 self.model,
+                 max_num_features=50,
+                 importance_type=importance_type,
+-                figsize=(10, 20),
++                figsize=(10, 20)
+             )
+-            ax.set_title(f"Feature Importance ({importance_type})")
+\ No newline at end of file
++            ax.set_title(f"Feature Importance ({importance_type})")
+diff --git a/vnpy/alpha/model/models/mlp_model.py b/vnpy/alpha/model/models/mlp_model.py
+index 28c29748..1708b9ef 100644
+--- a/vnpy/alpha/model/models/mlp_model.py
++++ b/vnpy/alpha/model/models/mlp_model.py
+@@ -19,72 +19,78 @@ from vnpy.alpha import (
+ 
+ 
+ class MlpModel(AlphaModel):
+-    """Multi-layer perceptron regression model with stable preprocessing."""
+ 
+     def __init__(
+         self,
+-        input_size: int | None = None,
+-        hidden_sizes: tuple[int, ...] = (256, 128),
++        input_size: int = 158,
++        hidden_sizes: tuple[int, ...] = (256,),
+         lr: float = 0.001,
+-        n_epochs: int = 300,
+-        batch_size: int = 2000,
++        n_epochs: int = 200,
++        batch_size: int = 512,
+         early_stop_rounds: int = 50,
+-        eval_steps: int = 20,
+-        dropout: float = 0.1,
+-        weight_decay: float = 0.0,
++        eval_steps: int = 5,
+         device: str = "cpu",
+-        seed: int | None = 42,
++        optimizer: str = "adam",
++        weight_decay: float = 0.0,
++        seed: int | None = None,
+     ) -> None:
+-        self.input_size = input_size
+-        self.hidden_sizes = hidden_sizes
+-        self.lr = lr
+-        self.n_epochs = n_epochs
+-        self.batch_size = batch_size
+-        self.early_stop_rounds = early_stop_rounds
+-        self.eval_steps = eval_steps
+-        self.dropout = dropout
+-        self.weight_decay = weight_decay
+-        self.seed = seed
+-        self.device = device if device != "cuda" or torch.cuda.is_available() else "cpu"
+-
++        self.input_size: int = input_size
++        self.hidden_sizes: tuple[int, ...] = hidden_sizes
++        self.lr: float = lr
++        self.n_epochs: int = n_epochs
++        self.batch_size: int = batch_size
++        self.early_stop_rounds: int = early_stop_rounds
++        self.eval_steps: int = eval_steps
++        self.device: str = device
+         self.fitted: bool = False
+         self.feature_names: list[str] = []
+-        self.feature_mean: np.ndarray | None = None
+-        self.feature_std: np.ndarray | None = None
+         self.best_step: int | None = None
+ 
+         if seed is not None:
+             np.random.seed(seed)
+             torch.manual_seed(seed)
+-            if torch.cuda.is_available():
+-                torch.cuda.manual_seed_all(seed)
+ 
+         self._scorer = mean_squared_error
+ 
+-    def _sanitize_features(self, X: np.ndarray, fit: bool = False) -> np.ndarray:
+-        X = np.asarray(X, dtype=np.float64)
+-
+-        if fit:
+-            finite_mask = np.isfinite(X)
+-            valid_columns = finite_mask.any(axis=0)
+-            if not valid_columns.any():
+-                raise ValueError("No valid finite features available for MLP training")
+-
+-            X = X[:, valid_columns]
+-            feature_names = np.array(self.feature_names)
+-            self.feature_names = list(feature_names[valid_columns])
++        self.model: nn.Module = MlpNetwork(
++            input_size=input_size,
++            hidden_sizes=hidden_sizes,
++        )
+ 
+-            self.feature_mean = np.nanmean(X, axis=0)
+-            self.feature_mean = np.where(np.isfinite(self.feature_mean), self.feature_mean, 0.0)
+-            self.feature_std = np.nanstd(X, axis=0)
+-            self.feature_std = np.where(np.isfinite(self.feature_std) & (self.feature_std > 1e-12), self.feature_std, 1.0)
++        self.model = self.model.to(device)
++
++        optimizer_name = optimizer.lower()
++        if optimizer_name == "adam":
++            self.optimizer: optim.Optimizer = optim.Adam(
++                self.model.parameters(),
++                lr=lr,
++                weight_decay=weight_decay
++            )
++        elif optimizer_name == "sgd":
++            self.optimizer = optim.SGD(
++                self.model.parameters(),
++                lr=lr,
++                weight_decay=weight_decay
++            )
++        else:
++            raise NotImplementedError(f"optimizer {optimizer} is not supported!")
+ 
+-            if self.input_size is None:
+-                self.input_size = X.shape[1]
++        self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
++            self.optimizer,
++            mode="min",
++            factor=0.5,
++            patience=10,
++            threshold=0.0001,
++            threshold_mode="rel",
++            cooldown=0,
++            min_lr=0.00001,
++            eps=1e-08,
++        )
+ 
+-        X = np.where(np.isfinite(X), X, self.feature_mean)
+-        X = np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
+-        return X
++    def _sanitize_numpy(self, X: np.ndarray) -> np.ndarray:
++        X = np.asarray(X, dtype=np.float64)
++        X = np.where(np.isfinite(X), X, 0.0)
++        return np.clip(X, -10.0, 10.0)
+ 
+     def fit(
+         self,
+@@ -101,49 +107,22 @@ class MlpModel(AlphaModel):
+             df = df.sort(["datetime", "vt_symbol"])
+ 
+             features = df.select(df.columns[2: -1]).to_numpy()
+-            labels = np.array(df["label"])
+-
+-            if segment == Segment.TRAIN:
+-                self.feature_names = list(df.columns[2:-1])
+-                features = self._sanitize_features(features, fit=True)
+-            else:
+-                features = self._sanitize_features(features, fit=False)
+-
++            features = self._sanitize_numpy(features)
++            labels = np.asarray(df["label"], dtype=np.float64)
+             label_mask = np.isfinite(labels)
+             features = features[label_mask]
+             labels = labels[label_mask]
+ 
++            if features.size == 0 or labels.size == 0:
++                raise ValueError(f"No valid data in segment {segment.name} after sanitization")
++
+             train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
+             train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
+ 
+             evaluation_results[segment] = []
+ 
+-        if self.input_size is None:
+-            self.input_size = len(self.feature_names)
+-
+-        self.model: nn.Module = MlpNetwork(
+-            input_size=self.input_size,
+-            hidden_sizes=self.hidden_sizes,
+-        )
+-        self.model = self.model.to(self.device)
+-
+-        self.optimizer: optim.Optimizer = optim.Adam(
+-            self.model.parameters(),
+-            lr=self.lr,
+-            weight_decay=self.weight_decay
+-        )
+-
+-        self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
+-            self.optimizer,
+-            mode="min",
+-            factor=0.5,
+-            patience=10,
+-            threshold=0.0001,
+-            threshold_mode="rel",
+-            cooldown=0,
+-            min_lr=0.00001,
+-            eps=1e-08,
+-        )
++        df = dataset.fetch_learn(Segment.TRAIN)
++        self.feature_names = df.columns[2:-1]
+ 
+         early_stop_count: int = 0
+         train_loss: float = 0
+@@ -169,7 +148,6 @@ class MlpModel(AlphaModel):
+                     early_stop_count,
+                     best_valid_score
+                 )
+-                train_loss = 0.0
+ 
+         self.fitted = True
+ 
+@@ -185,14 +163,14 @@ class MlpModel(AlphaModel):
+         self.model.train()
+         self.optimizer.zero_grad()
+ 
+-        batch_indices = np.random.choice(train_samples, self.batch_size, replace=True)
++        batch_indices = np.random.choice(train_samples, min(self.batch_size, train_samples), replace=False)
++
+         batch_features = train_valid_data["x"][Segment.TRAIN][batch_indices]
+         batch_labels = train_valid_data["y"][Segment.TRAIN][batch_indices]
+ 
+         predictions = self.model(batch_features)
+         cur_loss = self._loss_fn(predictions, batch_labels)
+         cur_loss.backward()
+-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=5.0)
+ 
+         self.optimizer.step()
+         batch_loss.update(cur_loss.item())
+@@ -267,11 +245,15 @@ class MlpModel(AlphaModel):
+         df: pl.DataFrame = dataset.fetch_infer(segment)
+         df = df.sort(["datetime", "vt_symbol"])
+ 
+-        data: np.ndarray = df.select(self.feature_names).to_numpy()
+-        data = self._sanitize_features(data, fit=False)
++        data: np.ndarray = df.select(df.columns[2: -1]).to_numpy()
++        data = self._sanitize_numpy(data)
+ 
+         return cast(np.ndarray, self._predict_batch(torch.Tensor(data)))
+ 
++    def _check_tensor_nan(self, tensor: torch.Tensor, name: str) -> None:
++        if torch.isnan(tensor).any():
++            logger.warning(f"NaN values detected: {name}")
++
+     def detail(self) -> pd.DataFrame | None:
+         if not self.fitted:
+             logger.info("模型尚未训练，无法显示详细信息")
+@@ -298,10 +280,10 @@ class MlpModel(AlphaModel):
+         base_pred = self.model(test_data).detach()
+ 
+         for i, feature_name in enumerate(self.feature_names):
+-            perturbed = test_data.clone()
+-            perturbed[:, i] = 0.0
+-            perturbed_pred = self.model(perturbed).detach()
+-            importance = float(torch.mean(torch.abs(base_pred - perturbed_pred)).cpu())
++            perturbed_data = test_data.clone()
++            perturbed_data[:, i] += 0.1
++            pert_pred = self.model(perturbed_data).detach()
++            importance = float(torch.mean(torch.abs(pert_pred - base_pred)).cpu().numpy())
+             importance_dict[feature_name] = importance
+ 
+         df: pd.DataFrame = pd.DataFrame({
+@@ -338,7 +320,7 @@ class MlpNetwork(nn.Module):
+         self,
+         input_size: int,
+         output_size: int = 1,
+-        hidden_sizes: tuple[int] = (256,),
++        hidden_sizes: tuple[int, ...] = (256,),
+         activation: str = "LeakyReLU"
+     ) -> None:
+         super().__init__()
+@@ -361,6 +343,7 @@ class MlpNetwork(nn.Module):
+         ])
+ 
+         self.network = nn.ModuleList(layers)
++
+         self._initialize_weights()
+ 
+     def _get_activation(self, name: str) -> nn.Module:
+@@ -384,4 +367,4 @@ class MlpNetwork(nn.Module):
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         for layer in self.network:
+             x = layer(x)
+-        return x
+\ No newline at end of file
++        return x
+diff --git a/vnpy/alpha/workflow/pipeline.py b/vnpy/alpha/workflow/pipeline.py
+index 0aeeb54c..6cf390db 100644
+--- a/vnpy/alpha/workflow/pipeline.py
++++ b/vnpy/alpha/workflow/pipeline.py
+@@ -1,4 +1,5 @@
+ import time
++import traceback
+ import yaml
+ import json
+ from abc import ABC, abstractmethod
+@@ -19,7 +20,6 @@ from vnpy.trader.constant import Interval
+ 
+ 
+ class TaskStatus(Enum):
+-    """任务状态"""
+     PENDING = auto()
+     RUNNING = auto()
+     COMPLETED = auto()
+@@ -29,7 +29,6 @@ class TaskStatus(Enum):
+ 
+ @dataclass
+ class TaskResult:
+-    """任务结果"""
+     task_name: str
+     status: TaskStatus
+     output: Any = None
+@@ -41,7 +40,6 @@ class TaskResult:
+ 
+ @dataclass
+ class PipelineConfig:
+-    """流水线配置"""
+     name: str = "alpha_pipeline"
+     description: str = ""
+     version: str = "1.0.0"
+@@ -53,7 +51,6 @@ class PipelineConfig:
+ 
+ 
+ class BaseTask(ABC):
+-    """任务基类"""
+ 
+     def __init__(self, name: str, config: Dict[str, Any] = None) -> None:
+         self.name = name
+@@ -63,16 +60,13 @@ class BaseTask(ABC):
+         self.dependencies: List[str] = []
+ 
+     def add_dependency(self, task_name: str) -> None:
+-        """添加依赖任务"""
+         self.dependencies.append(task_name)
+ 
+     @abstractmethod
+     def execute(self, context: Dict[str, Any]) -> Any:
+-        """执行任务"""
+         pass
+ 
+     def run(self, context: Dict[str, Any]) -> TaskResult:
+-        """运行任务（带状态管理）"""
+         start_time = datetime.now()
+         self.status = TaskStatus.RUNNING
+ 
+@@ -92,7 +86,8 @@ class BaseTask(ABC):
+         except Exception as e:
+             self.status = TaskStatus.FAILED
+             end_time = datetime.now()
+-            error_msg = str(e)
++            error_msg = f"{type(e).__name__}: {str(e)}"
++            tb = traceback.format_exc()
+ 
+             result = TaskResult(
+                 task_name=self.name,
+@@ -102,14 +97,14 @@ class BaseTask(ABC):
+                 end_time=end_time,
+                 duration=(end_time - start_time).total_seconds()
+             )
+-            logger.error(f"Task {self.name} failed: {error_msg}")
++            logger.error(f"Task [{self.name}] failed: {error_msg}")
++            logger.debug(f"Task [{self.name}] traceback:\n{tb}")
+ 
+         self.result = result
+         return result
+ 
+ 
+ class DataLoadTask(BaseTask):
+-    """数据加载任务"""
+ 
+     def __init__(self, lab: AlphaLab, config: Dict[str, Any]) -> None:
+         super().__init__("data_load", config)
+@@ -119,6 +114,9 @@ class DataLoadTask(BaseTask):
+         logger.info("Executing DataLoadTask...")
+ 
+         vt_symbols = self.config.get("vt_symbols", [])
++        if not vt_symbols:
++            raise ValueError("vt_symbols is empty in data config")
++
+         interval_str = self.config.get("interval", "d")
+         start = self.config.get("start", "2010-01-01")
+         end = self.config.get("end", "2024-01-01")
+@@ -126,7 +124,6 @@ class DataLoadTask(BaseTask):
+ 
+         interval = Interval(interval_str) if isinstance(interval_str, str) else interval_str
+ 
+-        # 加载数据
+         df = self.lab.load_bar_df(
+             vt_symbols=vt_symbols,
+             interval=interval,
+@@ -136,7 +133,14 @@ class DataLoadTask(BaseTask):
+         )
+ 
+         if df is None:
+-            raise ValueError("Failed to load data")
++            raise ValueError("Failed to load data: load_bar_df returned None")
++
++        if df.is_empty():
++            raise ValueError("Failed to load data: resulting DataFrame is empty")
++
++        row_count = df.height
++        symbol_count = df["vt_symbol"].n_unique()
++        logger.info(f"DataLoadTask completed: {row_count} rows, {symbol_count} symbols loaded")
+ 
+         return {
+             "dataframe": df,
+@@ -148,7 +152,6 @@ class DataLoadTask(BaseTask):
+ 
+ 
+ class DatasetBuildTask(BaseTask):
+-    """数据集构建任务"""
+ 
+     def __init__(self, config: Dict[str, Any]) -> None:
+         super().__init__("dataset_build", config)
+@@ -162,17 +165,26 @@ class DatasetBuildTask(BaseTask):
+ 
+         df = data_result["dataframe"]
+ 
+-        # 创建数据集（这里假设使用Alpha158）
+         train_period = tuple(self.config.get("train_period", ("2010-01-01", "2018-01-01")))
+         valid_period = tuple(self.config.get("valid_period", ("2018-01-01", "2020-01-01")))
+         test_period = tuple(self.config.get("test_period", ("2020-01-01", "2024-01-01")))
+ 
+-        # 延迟导入避免循环依赖
+         from vnpy.alpha.dataset.datasets.alpha_158 import Alpha158
++
++        logger.info(f"Building Alpha158 dataset: train={train_period}, valid={valid_period}, test={test_period}")
+         dataset = Alpha158(df, train_period, valid_period, test_period)
++
++        logger.info("Preparing dataset features...")
+         dataset.prepare_data()
++
++        logger.info("Processing dataset (applying processors)...")
+         dataset.process_data()
+ 
++        feature_count = len(dataset.feature_expressions)
++        infer_rows = dataset.infer_df.height
++        learn_rows = dataset.learn_df.height
++        logger.info(f"DatasetBuildTask completed: {feature_count} features, infer_rows={infer_rows}, learn_rows={learn_rows}")
++
+         return {
+             "dataset": dataset,
+             "train_period": train_period,
+@@ -182,7 +194,6 @@ class DatasetBuildTask(BaseTask):
+ 
+ 
+ class ModelTrainTask(BaseTask):
+-    """模型训练任务"""
+ 
+     def __init__(self, config: Dict[str, Any]) -> None:
+         super().__init__("model_train", config)
+@@ -199,10 +210,14 @@ class ModelTrainTask(BaseTask):
+         model_type = self.config.get("model_type", "lasso")
+         model_name = self.config.get("model_name", "default_model")
+ 
+-        # 根据配置创建模型
++        logger.info(f"Creating model: type={model_type}, name={model_name}")
+         model = self._create_model(model_type)
++
++        logger.info("Starting model training...")
+         model.fit(dataset)
+ 
++        logger.info(f"ModelTrainTask completed: model_type={model_type}, model_name={model_name}")
++
+         return {
+             "model": model,
+             "model_name": model_name,
+@@ -210,7 +225,6 @@ class ModelTrainTask(BaseTask):
+         }
+ 
+     def _create_model(self, model_type: str) -> AlphaModel:
+-        """根据类型创建模型"""
+         if model_type == "lasso":
+             from vnpy.alpha.model.models.lasso_model import LassoModel
+             return LassoModel()
+@@ -225,7 +239,6 @@ class ModelTrainTask(BaseTask):
+ 
+ 
+ class SignalGenerateTask(BaseTask):
+-    """信号生成任务"""
+ 
+     def __init__(self, config: Dict[str, Any]) -> None:
+         super().__init__("signal_generate", config)
+@@ -244,18 +257,22 @@ class SignalGenerateTask(BaseTask):
+         segment_str = self.config.get("segment", "test")
+         segment = Segment[segment_str.upper()]
+ 
+-        # 生成预测信号
++        logger.info(f"Generating predictions for segment: {segment_str}")
+         predictions = model.predict(dataset, segment)
+ 
+-        # 获取原始数据
++        nan_count = sum(1 for p in predictions if p != p)
++        inf_count = sum(1 for p in predictions if abs(p) == float("inf"))
++        logger.info(f"SignalGenerateTask: {len(predictions)} predictions, nan={nan_count}, inf={inf_count}")
++
+         df = dataset.fetch_infer(segment)
+         df = df.sort(["datetime", "vt_symbol"])
+ 
+-        # 创建信号DataFrame
+         signal_df = df.select(["datetime", "vt_symbol"]).with_columns(
+             pl.Series("signal", predictions)
+         )
+ 
++        logger.info(f"SignalGenerateTask completed: {signal_df.height} signals generated")
++
+         return {
+             "signal": signal_df,
+             "segment": segment
+@@ -263,7 +280,6 @@ class SignalGenerateTask(BaseTask):
+ 
+ 
+ class BacktestTask(BaseTask):
+-    """回测任务"""
+ 
+     def __init__(self, lab: AlphaLab, config: Dict[str, Any]) -> None:
+         super().__init__("backtest", config)
+@@ -282,28 +298,26 @@ class BacktestTask(BaseTask):
+         interval = data_result["interval"]
+         signal_df = signal_result["signal"]
+ 
+-        # 创建回测引擎
+         engine = BacktestingEngine(self.lab)
+ 
+-        # 设置回测参数
+         start_str = self.config.get("start")
+         end_str = self.config.get("end")
+         capital = self.config.get("capital", 1000000)
+         risk_free = self.config.get("risk_free", 0)
+         annual_days = self.config.get("annual_days", 240)
+ 
+-        # 策略类和配置
+         strategy_class = self.config.get("strategy_class")
+         strategy_setting = self.config.get("strategy_setting", {})
+ 
+         if not strategy_class:
+             raise ValueError("strategy_class not specified in config")
+ 
+-        # 解析日期
++        if not start_str or not end_str:
++            raise ValueError("backtest start/end dates not specified in config")
++
+         start = datetime.strptime(start_str, "%Y-%m-%d")
+         end = datetime.strptime(end_str, "%Y-%m-%d")
+ 
+-        # 设置参数
+         engine.set_parameters(
+             vt_symbols=vt_symbols,
+             interval=interval,
+@@ -314,17 +328,19 @@ class BacktestTask(BaseTask):
+             annual_days=annual_days
+         )
+ 
+-        # 添加策略
+         engine.add_strategy(strategy_class, strategy_setting, signal_df)
+ 
+-        # 加载数据和回测
++        logger.info("Loading backtest data...")
+         engine.load_data()
++
++        logger.info("Running backtesting...")
+         engine.run_backtesting()
+ 
+-        # 计算结果
+         daily_df = engine.calculate_result()
+         statistics = engine.calculate_statistics()
+ 
++        logger.info("BacktestTask completed")
++
+         return {
+             "engine": engine,
+             "daily_df": daily_df,
+@@ -333,7 +349,6 @@ class BacktestTask(BaseTask):
+ 
+ 
+ class AlphaPipeline:
+-    """Alpha投研流水线"""
+ 
+     def __init__(self, name: str = "alpha_pipeline") -> None:
+         self.name = name
+@@ -344,7 +359,6 @@ class AlphaPipeline:
+         self.config: Optional[PipelineConfig] = None
+ 
+     def add_task(self, task: BaseTask, order: int = None) -> None:
+-        """添加任务"""
+         self.tasks[task.name] = task
+         if order is not None:
+             while len(self.task_order) <= order:
+@@ -354,11 +368,9 @@ class AlphaPipeline:
+             self.task_order.append(task.name)
+ 
+     def set_config(self, config: PipelineConfig) -> None:
+-        """设置配置"""
+         self.config = config
+ 
+     def load_config_from_yaml(self, path: str) -> PipelineConfig:
+-        """从YAML文件加载配置"""
+         with open(path, 'r', encoding='utf-8') as f:
+             config_dict = yaml.safe_load(f)
+ 
+@@ -366,7 +378,6 @@ class AlphaPipeline:
+         return self.config
+ 
+     def save_config_to_yaml(self, path: str) -> None:
+-        """保存配置到YAML文件"""
+         if not self.config:
+             raise ValueError("No config to save")
+ 
+@@ -385,57 +396,70 @@ class AlphaPipeline:
+             yaml.dump(config_dict, f, allow_unicode=True, default_flow_style=False)
+ 
+     def build_from_config(self, lab: AlphaLab, config: PipelineConfig) -> None:
+-        """从配置构建流水线"""
+         self.config = config
+ 
+-        # 数据加载任务
+         data_task = DataLoadTask(lab, config.data)
+         self.add_task(data_task, 0)
+ 
+-        # 数据集构建任务
+         dataset_task = DatasetBuildTask(config.dataset)
+         dataset_task.add_dependency("data_load")
+         self.add_task(dataset_task, 1)
+ 
+-        # 模型训练任务
+         model_task = ModelTrainTask(config.model)
+         model_task.add_dependency("dataset_build")
+         self.add_task(model_task, 2)
+ 
+-        # 信号生成任务
+         signal_task = SignalGenerateTask(config.signal)
+         signal_task.add_dependency("dataset_build")
+         signal_task.add_dependency("model_train")
+         self.add_task(signal_task, 3)
+ 
+-        # 回测任务
+         backtest_task = BacktestTask(lab, config.backtest)
+         backtest_task.add_dependency("data_load")
+         backtest_task.add_dependency("signal_generate")
+         self.add_task(backtest_task, 4)
+ 
+     def run(self) -> Dict[str, TaskResult]:
+-        """运行流水线"""
+         logger.info(f"Starting pipeline: {self.name}")
+         start_time = time.time()
+ 
+-        # 按顺序执行任务
+         for task_name in self.task_order:
+             if not task_name:
+                 continue
+ 
+             task = self.tasks[task_name]
+ 
+-            # 检查依赖
++            dep_failed = False
+             for dep_name in task.dependencies:
+                 if dep_name not in self.results:
+-                    raise ValueError(f"Dependency {dep_name} not completed before {task_name}")
++                    error_msg = f"Dependency [{dep_name}] not completed before [{task_name}]"
++                    logger.error(error_msg)
++                    task.status = TaskStatus.SKIPPED
++                    task.result = TaskResult(
++                        task_name=task_name,
++                        status=TaskStatus.SKIPPED,
++                        error=error_msg
++                    )
++                    self.results[task_name] = task.result
++                    dep_failed = True
++                    break
++
+                 if self.results[dep_name].status == TaskStatus.FAILED:
+-                    logger.warning(f"Skipping {task_name} due to failed dependency {dep_name}")
++                    logger.warning(f"Skipping [{task_name}] due to failed dependency [{dep_name}]")
+                     task.status = TaskStatus.SKIPPED
+-                    continue
++                    task.result = TaskResult(
++                        task_name=task_name,
++                        status=TaskStatus.SKIPPED,
++                        error=f"Dependency [{dep_name}] failed"
++                    )
++                    self.results[task_name] = task.result
++                    dep_failed = True
++                    break
++
++            if dep_failed:
++                continue
+ 
+-            # 运行任务
++            logger.info(f"Running task: [{task_name}]")
+             result = task.run(self.context)
+             self.results[task_name] = result
+ 
+@@ -443,16 +467,15 @@ class AlphaPipeline:
+                 self.context[task_name] = result.output
+ 
+             if result.status == TaskStatus.FAILED:
+-                logger.error(f"Pipeline stopped due to failed task: {task_name}")
++                logger.error(f"Pipeline stopped due to failed task: [{task_name}] - {result.error}")
+                 break
+ 
+         end_time = time.time()
+-        logger.info(f"Pipeline completed in {end_time - start_time:.2f}s")
++        logger.info(f"Pipeline [{self.name}] completed in {end_time - start_time:.2f}s")
+ 
+         return self.results
+ 
+     def get_summary(self) -> Dict[str, Any]:
+-        """获取执行摘要"""
+         summary = {
+             "pipeline_name": self.name,
+             "total_tasks": len(self.tasks),
+@@ -466,7 +489,8 @@ class AlphaPipeline:
+         for name, result in self.results.items():
+             summary["tasks"][name] = {
+                 "status": result.status.name,
+-                "duration": result.duration
++                "duration": result.duration,
++                "error": result.error
+             }
+ 
+             if result.status == TaskStatus.COMPLETED:
+@@ -482,9 +506,7 @@ class AlphaPipeline:
+         return summary
+ 
+ 
+-# ==================== 配置示例 ====================
+ def create_sample_config() -> PipelineConfig:
+-    """创建示例配置"""
+     return PipelineConfig(
+         name="sample_alpha_pipeline",
+         description="示例Alpha投研流水线",

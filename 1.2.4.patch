@@ -1,0 +1,1545 @@
+diff --git a/vnpy/alpha/dataset/__init__.py b/vnpy/alpha/dataset/__init__.py
+index aef1d9fa..d754ae0d 100644
+--- a/vnpy/alpha/dataset/__init__.py
++++ b/vnpy/alpha/dataset/__init__.py
+@@ -10,7 +10,7 @@ from .processor import (
+     process_ts_norm,
+     process_drop_feature,
+     process_cs_fill_na,
+-
++)
+ 
+ __all__ = [
+     "AlphaDataset",
+diff --git a/vnpy/alpha/dataset/datasets/alpha_158.py b/vnpy/alpha/dataset/datasets/alpha_158.py
+index 8812496e..21646dbc 100644
+--- a/vnpy/alpha/dataset/datasets/alpha_158.py
++++ b/vnpy/alpha/dataset/datasets/alpha_158.py
+@@ -1,6 +1,58 @@
++import numpy as np
+ import polars as pl
+ 
+ from vnpy.alpha import AlphaDataset
++from vnpy.alpha.dataset import (
++    process_replace_inf,
++    process_cs_fill_na,
++    process_fill_na,
++    process_drop_feature,
++    process_robust_zscore_norm,
++    process_drop_na,
++)
++
++
++def _feature_columns(df: pl.DataFrame) -> list[str]:
++    if "label" in df.columns:
++        return list(df.columns[2:-1])
++    return list(df.columns[2:])
++
++
++def _invalid_feature_names(df: pl.DataFrame) -> list[str]:
++    feature_columns = _feature_columns(df)
++    if not feature_columns:
++        return []
++
++    X = df.select(feature_columns).to_numpy()
++    invalid_names: list[str] = []
++
++    for idx, name in enumerate(feature_columns):
++        values = np.asarray(X[:, idx], dtype=np.float64)
++        finite_values = values[np.isfinite(values)]
++
++        if finite_values.size == 0:
++            invalid_names.append(name)
++            continue
++
++        if np.nanstd(finite_values) <= 1e-12:
++            invalid_names.append(name)
++
++    return invalid_names
++
++
++def _drop_invalid_features(df: pl.DataFrame) -> pl.DataFrame:
++    invalid_names = _invalid_feature_names(df)
++    if not invalid_names:
++        return df
++    return process_drop_feature(df, invalid_names)
++
++
++def _drop_invalid_labels(df: pl.DataFrame) -> pl.DataFrame:
++    if "label" not in df.columns:
++        return df
++
++    df = process_replace_inf(df, names=["label"])
++    return process_drop_na(df, subset=["label"])
+ 
+ 
+ class Alpha158(AlphaDataset):
+@@ -13,7 +65,6 @@ class Alpha158(AlphaDataset):
+         valid_period: tuple[str, str],
+         test_period: tuple[str, str]
+     ) -> None:
+-        """Constructor"""
+         super().__init__(
+             df=df,
+             train_period=train_period,
+@@ -21,7 +72,6 @@ class Alpha158(AlphaDataset):
+             test_period=test_period,
+         )
+ 
+-        # Candlestick pattern features
+         self.add_feature("kmid", "(close - open) / open")
+         self.add_feature("klen", "(high - low) / open")
+         self.add_feature("kmid_2", "(close - open) / (high - low + 1e-12)")
+@@ -32,11 +82,9 @@ class Alpha158(AlphaDataset):
+         self.add_feature("ksft", "(close * 2 - high - low) / open")
+         self.add_feature("ksft_2", "(close * 2 - high - low) / (high - low + 1e-12)")
+ 
+-        # Price change features
+         for field in ["open", "high", "low", "vwap"]:
+             self.add_feature(f"{field}_0", f"{field} / close")
+ 
+-        # Time series features
+         windows: list[int] = [5, 10, 20, 30, 60]
+ 
+         for w in windows:
+@@ -126,5 +174,26 @@ class Alpha158(AlphaDataset):
+         for w in windows:
+             self.add_feature(f"vsumd_{w}", f"(ts_sum(ts_greater(volume - ts_delay(volume, 1), 0), {w}) - ts_sum(ts_greater(ts_delay(volume, 1) - volume, 0), {w})) / (ts_sum(ts_abs(volume - ts_delay(volume, 1)), {w}) + 1e-12)")
+ 
+-        # Set label
+         self.set_label("ts_delay(close, -3) / ts_delay(close, -1) - 1")
++
++        train_start, train_end = train_period
++
++        self.add_processor("infer", lambda df: process_replace_inf(df))
++        self.add_processor("infer", lambda df: process_cs_fill_na(df))
++        self.add_processor("infer", _drop_invalid_features)
++        self.add_processor("infer", lambda df: process_fill_na(df, value=0.0))
++
++        self.add_processor("learn", lambda df: process_replace_inf(df))
++        self.add_processor("learn", _drop_invalid_features)
++        self.add_processor(
++            "learn",
++            lambda df: process_robust_zscore_norm(
++                df,
++                fit_start_time=train_start,
++                fit_end_time=train_end,
++                clip_outlier=True,
++                clip_value=5.0,
++            )
++        )
++        self.add_processor("learn", lambda df: process_fill_na(df, value=0.0))
++        self.add_processor("learn", _drop_invalid_labels)
+\ No newline at end of file
+diff --git a/vnpy/alpha/dataset/processor.py b/vnpy/alpha/dataset/processor.py
+index 14286a75..0c5024a7 100644
+--- a/vnpy/alpha/dataset/processor.py
++++ b/vnpy/alpha/dataset/processor.py
+@@ -4,80 +4,205 @@ import numpy as np
+ import polars as pl
+ 
+ from .utility import to_datetime
+-    """Time-series normalization"""
+-    _df: pl.DataFrame = df.fill_nan(None)
+ 
+-    if fit_start_time and fit_end_time:
+-        fit_start_time = to_datetime(fit_start_time)
+-        fit_end_time = to_datetime(fit_end_time)
+-        _df = _df.filter((pl.col("datetime") >= fit_start_time) & (pl.col("datetime") <= fit_end_time))
+-            pl.lit(np.nanmean(_df[name])).alias("mean"),
+-            pl.lit(np.nanstd(_df[name])).alias("std"),
+-        )
+ 
+-        df = df.with_columns(
+-            .alias(name)
+-        ).drop(["mean", "std"])
++def _feature_columns(df: pl.DataFrame, names: list[str] | None = None) -> list[str]:
++    if names is not None:
++        return [name for name in names if name in df.columns]
++
++    if "label" in df.columns:
++        return list(df.columns[2:-1])
++
++    return list(df.columns[2:])
++
++
++def _cast_feature_columns(df: pl.DataFrame, names: list[str]) -> pl.DataFrame:
++    if not names:
++        return df
++
++    return df.with_columns([
++        pl.col(name).cast(pl.Float64, strict=False).fill_nan(None).alias(name)
++        for name in names
++    ])
++
++
++def process_replace_inf(
++    df: pl.DataFrame,
++    names: list[str] | None = None,
++    value: float | None = None
++) -> pl.DataFrame:
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++
++    expressions: list[pl.Expr] = []
++    for name in names:
++        expr = pl.when(pl.col(name).is_infinite()).then(value).otherwise(pl.col(name)).alias(name)
++        expressions.append(expr)
++
++    return df.with_columns(expressions) if expressions else df
++
++
++def process_fill_na(
++    df: pl.DataFrame,
++    names: list[str] | None = None,
++    value: float = 0.0
++) -> pl.DataFrame:
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++
++    expressions = [pl.col(name).fill_null(value).alias(name) for name in names]
++    return df.with_columns(expressions) if expressions else df
++
++
++def process_drop_na(df: pl.DataFrame, subset: list[str] | None = None) -> pl.DataFrame:
++    if subset is None:
++        subset = ["label"] if "label" in df.columns else _feature_columns(df)
+ 
+-    return df
++    subset = [name for name in subset if name in df.columns]
++    if not subset:
++        return df
+ 
+-    """Drop feature columns"""
++    df = _cast_feature_columns(df, subset)
++    return df.drop_nulls(subset=subset)
++
++
++def process_drop_feature(df: pl.DataFrame, names: list[str]) -> pl.DataFrame:
++    names = [name for name in names if name in df.columns]
++    if not names:
++        return df
+     return df.drop(names)
+ 
+ 
+ def process_cs_fill_na(df: pl.DataFrame, names: list[str] | None = None) -> pl.DataFrame:
+-    """Fill missing values with cross-sectional means"""
+-    _df: pl.DataFrame = df.fill_nan(None)
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++    if not names:
++        return df
++
++    filled_df = df
++    medians_df = df.select([
++        pl.col(name).median().alias(name)
++        for name in names
++    ])
++    medians = medians_df.row(0, named=True)
++
++    expressions: list[pl.Expr] = []
++    for name in names:
++        fallback = medians.get(name)
++        if fallback is None or not np.isfinite(fallback):
++            fallback = 0.0
++
++        expr = (
++            pl.col(name)
++            .fill_null(pl.col(name).mean().over("datetime"))
++            .fill_null(float(fallback))
++            .fill_null(0.0)
++            .alias(name)
++        )
++        expressions.append(expr)
+ 
+-    if names is None:
+-        names = _df.columns[2:-1]
++    filled_df = filled_df.with_columns(expressions)
++    return filled_df
+ 
+-    for col in names:
+-        df = df.with_columns(
+-            _df.select(
+-                pl.col(col).fill_null(pl.col(col).mean().over("datetime")).alias(col)
+-            )
+-        )
++
++def process_ts_norm(
++    df: pl.DataFrame,
++    fit_start_time: datetime | str | None = None,
++    fit_end_time: datetime | str | None = None,
++    names: list[str] | None = None,
++    clip_outlier: bool = False,
++    clip_value: float = 5.0
++) -> pl.DataFrame:
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++    if not names:
++        return df
++
++    fit_df = df
++    if fit_start_time and fit_end_time:
++        start = to_datetime(fit_start_time)
++        end = to_datetime(fit_end_time)
++        fit_df = fit_df.filter((pl.col("datetime") >= start) & (pl.col("datetime") <= end))
++
++    X = fit_df.select(names).to_numpy()
++    means = np.nanmean(X, axis=0)
++    stds = np.nanstd(X, axis=0)
++
++    means = np.where(np.isfinite(means), means, 0.0)
++    stds = np.where(np.isfinite(stds) & (stds > 1e-12), stds, 1.0)
++
++    expressions: list[pl.Expr] = []
++    for idx, name in enumerate(names):
++        expr = ((pl.col(name) - float(means[idx])) / float(stds[idx])).cast(pl.Float64)
++        if clip_outlier:
++            expr = expr.clip(-clip_value, clip_value)
++        expressions.append(expr.alias(name))
++
++    return df.with_columns(expressions)
+ 
+ 
+ def process_robust_zscore_norm(
+     df: pl.DataFrame,
+     fit_start_time: datetime | str | None = None,
+     fit_end_time: datetime | str | None = None,
+-    clip_outlier: bool = True
++    names: list[str] | None = None,
++    clip_outlier: bool = True,
++    clip_value: float = 5.0
+ ) -> pl.DataFrame:
+-    """Robust Z-Score normalization"""
+-    _df: pl.DataFrame = df.fill_nan(None)
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++    if not names:
++        return df
+ 
++    fit_df = df
+     if fit_start_time and fit_end_time:
+-        fit_start_time = to_datetime(fit_start_time)
+-        fit_end_time = to_datetime(fit_end_time)
+-        _df = _df.filter((pl.col("datetime") >= fit_start_time) & (pl.col("datetime") <= fit_end_time))
++        start = to_datetime(fit_start_time)
++        end = to_datetime(fit_end_time)
++        fit_df = fit_df.filter((pl.col("datetime") >= start) & (pl.col("datetime") <= end))
+ 
+-    cols = df.columns[2:-1]
+-    X = _df.select(cols).to_numpy()
++    X = fit_df.select(names).to_numpy()
++    medians = np.nanmedian(X, axis=0)
++    mad = np.nanmedian(np.abs(X - medians), axis=0) * 1.4826
+ 
+-    mean_train = np.nanmedian(X, axis=0)
+-                (pl.col(col) / pl.col("mad") / 1.4826).clip(-3, 3).alias(col)
+-    for name in cols:
+-        normalized_col = (
+-            (pl.col(name) - mean_train[cols.index(name)]) / std_train[cols.index(name)]
+-        ).cast(pl.Float64)
++    medians = np.where(np.isfinite(medians), medians, 0.0)
++    mad = np.where(np.isfinite(mad) & (mad > 1e-12), mad, 1.0)
+ 
++    expressions: list[pl.Expr] = []
++    for idx, name in enumerate(names):
++        expr = ((pl.col(name) - float(medians[idx])) / float(mad[idx])).cast(pl.Float64)
+         if clip_outlier:
+-            normalized_col = normalized_col.clip(-3, 3)
++            expr = expr.clip(-clip_value, clip_value)
++        expressions.append(expr.alias(name))
+ 
+-        df = df.with_columns(normalized_col.alias(name))
++    return df.with_columns(expressions)
+ 
+-    return df
+ 
+-                ((pl.col(col) - pl.col("mean")) / pl.col("std")).alias(col)
++def process_cs_norm(df: pl.DataFrame, names: list[str] | None = None) -> pl.DataFrame:
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++    if not names:
++        return df
+ 
+-    _df = _df.with_columns([
+-        ((pl.col(col).rank("average").over("datetime") / pl.col("datetime").count().over("datetime")) - 0.5) * 3.46
+-        for col in names
+-    ])
++    expressions: list[pl.Expr] = []
++    for name in names:
++        mean_expr = pl.col(name).mean().over("datetime")
++        std_expr = pl.col(name).std().over("datetime")
++        safe_std_expr = pl.when(std_expr.abs() > 1e-12).then(std_expr).otherwise(1.0)
++        expressions.append(((pl.col(name) - mean_expr) / safe_std_expr).cast(pl.Float64).alias(name))
++
++    return df.with_columns(expressions)
++
++
++def process_cs_rank_norm(df: pl.DataFrame, names: list[str] | None = None) -> pl.DataFrame:
++    names = _feature_columns(df, names)
++    df = _cast_feature_columns(df, names)
++    if not names:
++        return df
+ 
+-    df = df.with_columns([
++    expressions: list[pl.Expr] = []
++    count_expr = pl.len().over("datetime")
++    for name in names:
++        rank_expr = pl.col(name).rank("average").over("datetime")
++        expressions.append((((rank_expr / count_expr) - 0.5) * 3.46).cast(pl.Float64).alias(name))
+ 
+-    return df
++    return df.with_columns(expressions)
+\ No newline at end of file
+diff --git a/vnpy/alpha/lab.py b/vnpy/alpha/lab.py
+index 769757aa..605de428 100644
+--- a/vnpy/alpha/lab.py
++++ b/vnpy/alpha/lab.py
+@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
+ from collections import defaultdict
+ from functools import lru_cache
+ 
++import numpy as np
+ import polars as pl
+ 
+ from vnpy.trader.object import BarData
+@@ -206,7 +207,10 @@ class AlphaLab:
+                 pl.col("volume"),
+                 pl.col("turnover"),
+                 pl.col("open_interest"),
+-                (pl.col("turnover") / pl.col("volume")).alias("vwap")
++                pl.when(pl.col("volume") > 1e-9)
++                .then(pl.col("turnover") / pl.col("volume"))
++                .otherwise(0.0)
++                .alias("vwap")
+             )
+ 
+             # Check for empty data
+@@ -215,6 +219,8 @@ class AlphaLab:
+ 
+             # Normalize prices
+             close_0: float = df.select(pl.col("close")).item(0, 0)
++            if close_0 == 0.0 or not np.isfinite(close_0):
++                close_0 = 1.0
+ 
+             df = df.with_columns(
+                 (pl.col("open") / close_0).alias("open"),
+diff --git a/vnpy/alpha/model/models/lasso_model.py b/vnpy/alpha/model/models/lasso_model.py
+index f4bb12af..03302d7e 100644
+--- a/vnpy/alpha/model/models/lasso_model.py
++++ b/vnpy/alpha/model/models/lasso_model.py
+@@ -2,47 +2,138 @@ import numpy as np
+ import polars as pl
+ from sklearn.linear_model import Lasso      # type: ignore
+ 
+-from vnpy.alpha import (
+-    AlphaDataset,
+-    AlphaModel,
+-    Segment,
+-    logger
+-)
++from vnpy.alpha.dataset import AlphaDataset, Segment
++from vnpy.alpha.logger import logger
++from vnpy.alpha.model import AlphaModel
+ 
+ 
+-        df = df.sort(["datetime", "vt_symbol"])
++class LassoModel(AlphaModel):
++    """Lasso regression model with robust feature sanitization."""
+ 
+-        # Convert to numpy array
+-        data: np.ndarray = df.select(df.columns[2: -1]).to_numpy()
++    def __init__(
++        self,
++        alpha: float = 0.0005,
++        max_iter: int = 5000,
++        fit_intercept: bool = False,
++        tol: float = 1e-4,
++        random_state: int | None = None,
++    ) -> None:
++        self.alpha = alpha
++        self.max_iter = max_iter
++        self.fit_intercept = fit_intercept
++        self.tol = tol
++        self.random_state = random_state
+ 
+-        # Return prediction results
+-        max_iter: int = 1000,
++        self.model = Lasso(
++            alpha=self.alpha,
++            max_iter=self.max_iter,
++            fit_intercept=self.fit_intercept,
++            tol=self.tol,
++            random_state=self.random_state,
++            selection="cyclic",
++        )
++        self.feature_names: list[str] = []
++        self.feature_mean: np.ndarray | None = None
++        self.feature_std: np.ndarray | None = None
++        self.fitted: bool = False
+ 
+-        return result
++    def _feature_columns(self, df: pl.DataFrame) -> list[str]:
++        if "label" in df.columns:
++            return list(df.columns[2:-1])
++        return list(df.columns[2:])
+ 
+-    def detail(self) -> None:
+-        """
+-        Output detailed information about the model
+-
+-        Displays feature importance based on the coefficients
+-        of the LASSO model, showing only non-zero features
+-        sorted by absolute value.
+-        """
+-        # Get feature coefficients
+-        coef: np.ndarray = self.model.coef_
++    def _extract_frame(self, dataset: AlphaDataset, segment: Segment, infer: bool = False) -> pl.DataFrame:
++        fetcher = dataset.fetch_infer if infer else dataset.fetch_learn
++        df: pl.DataFrame = fetcher(segment)
++        return df.sort(["datetime", "vt_symbol"])
+ 
+-        # Extract feature coefficients
+-        data: list[tuple[str, float]] = list(zip(self.feature_names, coef, strict=False))
++    def _fit_transformer(self, X: np.ndarray, feature_names: list[str]) -> np.ndarray:
++        X = np.asarray(X, dtype=np.float64)
++        finite_mask = np.isfinite(X)
++        valid_columns = finite_mask.any(axis=0)
++        if not valid_columns.any():
++            raise ValueError("No valid finite features available for Lasso training")
+ 
+-        # Filter non-zero features
+-        data = [x for x in data if x[1]]
++        filtered_X = X[:, valid_columns]
++        filtered_feature_names = [name for name, keep in zip(feature_names, valid_columns, strict=False) if keep]
+ 
+-        # Sort by absolute value
+-        data.sort(key=lambda x: abs(x[1]), reverse=True)
++        means = np.nanmean(filtered_X, axis=0)
++        means = np.where(np.isfinite(means), means, 0.0)
++        filled_X = np.where(np.isfinite(filtered_X), filtered_X, means)
+ 
+-        # Filter out features with very small coefficients
+-        data = [x for x in data if round(x[1], 6) != 0]
++        stds = np.std(filled_X, axis=0)
++        informative_columns = stds > 1e-12
++        if not informative_columns.any():
++            raise ValueError("All candidate Lasso features are constant after sanitization")
+ 
+-        # Print feature importance
+-        logger.info(f"LASSO模型特征总数量: {len(data)}")
++        self.feature_names = [name for name, keep in zip(filtered_feature_names, informative_columns, strict=False) if keep]
++        self.feature_mean = means[informative_columns]
++        self.feature_std = np.where(stds[informative_columns] > 1e-12, stds[informative_columns], 1.0)
++
++        reduced_X = filled_X[:, informative_columns]
++        return np.clip((reduced_X - self.feature_mean) / self.feature_std, -10.0, 10.0)
++
++    def _transform(self, X: np.ndarray) -> np.ndarray:
++        if self.feature_mean is None or self.feature_std is None:
++            raise ValueError("Lasso feature transformer is not fitted")
++
++        X = np.asarray(X, dtype=np.float64)
++        X = np.where(np.isfinite(X), X, self.feature_mean)
++        return np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
++
++    def fit(self, dataset: AlphaDataset) -> None:
++        train_df = self._extract_frame(dataset, Segment.TRAIN)
++        valid_df = self._extract_frame(dataset, Segment.VALID)
++
++        full_feature_names = self._feature_columns(train_df)
++        X_train = train_df.select(full_feature_names).to_numpy()
++        y_train = np.asarray(train_df["label"], dtype=np.float64)
++
++        target_mask = np.isfinite(y_train)
++        X_train = X_train[target_mask]
++        y_train = y_train[target_mask]
++        if X_train.size == 0 or y_train.size == 0:
++            raise ValueError("Training dataset is empty after removing invalid labels")
++
++        X_train = self._fit_transformer(X_train, full_feature_names)
++        self.model.fit(X_train, y_train)
++        self.fitted = True
+ 
++        train_pred = self.model.predict(X_train)
++        train_mse = float(np.mean((train_pred - y_train) ** 2))
++        logger.info(f"LASSO训练完成: train_mse={train_mse:.6f}, feature_count={len(self.feature_names)}")
++
++        if valid_df.height:
++            X_valid = valid_df.select(self.feature_names).to_numpy()
++            y_valid = np.asarray(valid_df["label"], dtype=np.float64)
++            valid_mask = np.isfinite(y_valid)
++            X_valid = X_valid[valid_mask]
++            y_valid = y_valid[valid_mask]
++            if X_valid.size and y_valid.size:
++                X_valid = self._transform(X_valid)
++                valid_pred = self.model.predict(X_valid)
++                valid_mse = float(np.mean((valid_pred - y_valid) ** 2))
++                logger.info(f"LASSO验证完成: valid_mse={valid_mse:.6f}")
++
++    def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
++        if not self.fitted:
++            raise ValueError("Model has not been trained yet!")
++
++        df = self._extract_frame(dataset, segment, infer=True)
++        X = df.select(self.feature_names).to_numpy()
++        X = self._transform(X)
++        return self.model.predict(X)
++
++    def detail(self) -> None:
++        if not self.fitted:
++            logger.info("LASSO模型尚未训练")
++            return
++
++        coef: np.ndarray = self.model.coef_
++        data: list[tuple[str, float]] = list(zip(self.feature_names, coef, strict=False))
++        data = [item for item in data if round(item[1], 6) != 0]
++        data.sort(key=lambda item: abs(item[1]), reverse=True)
++
++        logger.info(f"LASSO模型特征总数量: {len(data)}")
++        for name, value in data[:20]:
++            logger.info(f"{name}: {value:.6f}")
+\ No newline at end of file
+diff --git a/vnpy/alpha/model/models/lgb_model.py b/vnpy/alpha/model/models/lgb_model.py
+index 0fa83e20..f2c8c112 100644
+--- a/vnpy/alpha/model/models/lgb_model.py
++++ b/vnpy/alpha/model/models/lgb_model.py
+@@ -5,83 +5,185 @@ import polars as pl
+ import matplotlib.pyplot as plt
+ 
+ from vnpy.alpha.dataset import AlphaDataset, Segment
++from vnpy.alpha.logger import logger
+ from vnpy.alpha.model import AlphaModel
+ 
+-        # Process training and validation separately
+-        for segment in [Segment.TRAIN, Segment.VALID]:
+-            # Get data for learning
+-            df: pl.DataFrame = dataset.fetch_learn(segment)
+-            df = df.sort(["datetime", "vt_symbol"])
++try:
++    import lightgbm as lgb      # type: ignore
++except ImportError as exc:      # pragma: no cover
++    lgb = None
++    _LIGHTGBM_IMPORT_ERROR = exc
++else:
++    _LIGHTGBM_IMPORT_ERROR = None
+ 
+-            # Convert to numpy arrays
+-        learning_rate: float = 0.1,
+-            label = np.array(df["label"])
+-        num_boost_round: int = 1000,
++
++class LgbModel(AlphaModel):
++    """LightGBM regression model with robust sanitization and adaptive defaults."""
++
++    def __init__(
++        self,
++        learning_rate: float = 0.05,
++        num_leaves: int = 31,
++        num_boost_round: int = 300,
+         early_stopping_rounds: int = 50,
+-        log_evaluation_period: int = 1,
+-        seed: int | None = None
+-        """
+-        Fit the model using the dataset
+-
+-        Parameters
+-        ----------
+-        dataset : AlphaDataset
+-            The dataset containing features and labels
+-
+-        Returns
+-        -------
+-        None
+-        """
+-        # Prepare task data
+-        ds: list[lgb.Dataset] = self._prepare_data(dataset)
+-
+-        # Execute model training
+-            callbacks=[
+-                lgb.early_stopping(self.early_stopping_rounds),      # Early stopping callback
+-            "objective": "mse",
++        log_evaluation_period: int = 20,
++        min_data_in_leaf: int = 20,
++        feature_fraction: float = 0.9,
++        bagging_fraction: float = 0.8,
++        bagging_freq: int = 1,
++        lambda_l2: float = 1.0,
++        seed: int | None = None,
++    ) -> None:
++        self.learning_rate = learning_rate
++        self.num_leaves = num_leaves
++        self.num_boost_round = num_boost_round
++        self.early_stopping_rounds = early_stopping_rounds
++        self.log_evaluation_period = log_evaluation_period
++        self.min_data_in_leaf = min_data_in_leaf
++        self.feature_fraction = feature_fraction
++        self.bagging_fraction = bagging_fraction
++        self.bagging_freq = bagging_freq
++        self.lambda_l2 = lambda_l2
++        self.seed = seed
++
++        self.model = None
++        self.feature_names: list[str] = []
++        self.feature_mean: np.ndarray | None = None
++        self.feature_std: np.ndarray | None = None
++        self.fitted: bool = False
++
++    def _feature_columns(self, df: pl.DataFrame) -> list[str]:
++        if "label" in df.columns:
++            return list(df.columns[2:-1])
++        return list(df.columns[2:])
++
++    def _extract_frame(self, dataset: AlphaDataset, segment: Segment, infer: bool = False) -> pl.DataFrame:
++        fetcher = dataset.fetch_infer if infer else dataset.fetch_learn
++        df: pl.DataFrame = fetcher(segment)
++        return df.sort(["datetime", "vt_symbol"])
++
++    def _fit_transformer(self, X: np.ndarray, feature_names: list[str]) -> np.ndarray:
++        X = np.asarray(X, dtype=np.float64)
++        finite_mask = np.isfinite(X)
++        valid_columns = finite_mask.any(axis=0)
++        if not valid_columns.any():
++            raise ValueError("No valid finite features available for LightGBM training")
++
++        filtered_X = X[:, valid_columns]
++        filtered_feature_names = [name for name, keep in zip(feature_names, valid_columns, strict=False) if keep]
++
++        means = np.nanmean(filtered_X, axis=0)
++        means = np.where(np.isfinite(means), means, 0.0)
++        filled_X = np.where(np.isfinite(filtered_X), filtered_X, means)
++
++        stds = np.std(filled_X, axis=0)
++        informative_columns = stds > 1e-12
++        if not informative_columns.any():
++            raise ValueError("All candidate LightGBM features are constant after sanitization")
++
++        self.feature_names = [name for name, keep in zip(filtered_feature_names, informative_columns, strict=False) if keep]
++        self.feature_mean = means[informative_columns]
++        self.feature_std = np.where(stds[informative_columns] > 1e-12, stds[informative_columns], 1.0)
++
++        reduced_X = filled_X[:, informative_columns]
++        return np.clip((reduced_X - self.feature_mean) / self.feature_std, -10.0, 10.0)
++
++    def _transform(self, X: np.ndarray) -> np.ndarray:
++        if self.feature_mean is None or self.feature_std is None:
++            raise ValueError("LightGBM feature transformer is not fitted")
++
++        X = np.asarray(X, dtype=np.float64)
++        X = np.where(np.isfinite(X), X, self.feature_mean)
++        return np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
++
++    def fit(self, dataset: AlphaDataset) -> None:
++        if lgb is None:
++            raise ImportError("lightgbm is not available") from _LIGHTGBM_IMPORT_ERROR
++
++        train_df = self._extract_frame(dataset, Segment.TRAIN)
++        valid_df = self._extract_frame(dataset, Segment.VALID)
++
++        full_feature_names = self._feature_columns(train_df)
++        X_train = train_df.select(full_feature_names).to_numpy()
++        y_train = np.asarray(train_df["label"], dtype=np.float64)
++
++        train_mask = np.isfinite(y_train)
++        X_train = X_train[train_mask]
++        y_train = y_train[train_mask]
++        if X_train.size == 0 or y_train.size == 0:
++            raise ValueError("Training dataset is empty after removing invalid labels")
++
++        X_train = self._fit_transformer(X_train, full_feature_names)
++        adaptive_min_data = max(10, min(self.min_data_in_leaf, max(1, X_train.shape[0] // 20)))
++
++        train_set = lgb.Dataset(X_train, label=y_train, feature_name=self.feature_names)
++        valid_sets: list = [train_set]
++        valid_names = ["train"]
++
++        callbacks = []
++        if self.log_evaluation_period > 0:
++            callbacks.append(lgb.log_evaluation(self.log_evaluation_period))
++
++        if valid_df.height:
++            X_valid = valid_df.select(self.feature_names).to_numpy()
++            y_valid = np.asarray(valid_df["label"], dtype=np.float64)
++            valid_mask = np.isfinite(y_valid)
++            X_valid = X_valid[valid_mask]
++            y_valid = y_valid[valid_mask]
++            if X_valid.size and y_valid.size:
++                X_valid = self._transform(X_valid)
++                valid_set = lgb.Dataset(X_valid, label=y_valid, feature_name=self.feature_names)
++                valid_sets.append(valid_set)
++                valid_names.append("valid")
++                if self.early_stopping_rounds > 0:
++                    callbacks.append(lgb.early_stopping(self.early_stopping_rounds, verbose=False))
++
++        params = {
++            "objective": "regression",
++            "metric": "l2",
++            "verbosity": -1,
++            "learning_rate": self.learning_rate,
++            "num_leaves": self.num_leaves,
++            "min_data_in_leaf": adaptive_min_data,
++            "feature_fraction": self.feature_fraction,
++            "bagging_fraction": self.bagging_fraction,
++            "bagging_freq": self.bagging_freq,
++            "lambda_l2": self.lambda_l2,
++            "seed": self.seed,
++        }
++
++        self.model = lgb.train(
++            params,
++            train_set,
++            num_boost_round=self.num_boost_round,
++            valid_sets=valid_sets,
++            valid_names=valid_names,
++            callbacks=callbacks,
+         )
++        self.fitted = True
+ 
+-            "seed": seed
+-            The dataset containing features
+-        segment : Segment
+-            The segment to make predictions on
+-
+-        Returns
+-        -------
+-        np.ndarray
+-
+-    def _prepare_data(self, dataset: AlphaDataset) -> list[lgb.Dataset]:
+-        ------
+-        ValueError
+-            If the model has not been fitted yet
+-        """
+-        # Check if model exists
+-        if self.model is None:
+-            raise ValueError("model is not fitted yet!")
++        train_pred = cast(np.ndarray, self.model.predict(X_train))
++        train_mse = float(np.mean((train_pred - y_train) ** 2))
++        logger.info(f"LightGBM训练完成: train_mse={train_mse:.6f}, feature_count={len(self.feature_names)}")
+ 
+-        # Get data for inference
+-        df: pl.DataFrame = dataset.fetch_infer(segment)
+-        list[lgb.Dataset]
+-            List of LightGBM datasets for training and validation
+-        # Convert to numpy array
+-        ds: list[lgb.Dataset] = []
++        if len(valid_sets) > 1:
++            valid_pred = cast(np.ndarray, self.model.predict(X_valid))
++            valid_mse = float(np.mean((valid_pred - y_valid) ** 2))
++            logger.info(f"LightGBM验证完成: valid_mse={valid_mse:.6f}")
+ 
+-        # Return prediction results
+-        result: np.ndarray = cast(np.ndarray, self.model.predict(data))
++    def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
++        if not self.fitted or self.model is None:
++            raise ValueError("model is not fitted yet!")
++
++        df = self._extract_frame(dataset, segment, infer=True)
++        X = df.select(self.feature_names).to_numpy()
++        X = self._transform(X)
++        result: np.ndarray = cast(np.ndarray, self.model.predict(X))
+         return result
+ 
+     def detail(self) -> None:
+-        """
+-        Display model details with feature importance plots
+-
+-        Generates two plots showing feature importance based on
+-        'split' and 'gain' metrics.
+-
+-        Returns
+-        -------
+-        None
+-        """
+         if not self.model:
++            logger.info("LightGBM模型尚未训练")
+             return
+ 
+         for importance_type in ["split", "gain"]:
+@@ -89,6 +191,6 @@ from vnpy.alpha.model import AlphaModel
+                 self.model,
+                 max_num_features=50,
+                 importance_type=importance_type,
+-                figsize=(10, 20)
++                figsize=(10, 20),
+             )
+-            ax.set_title(f"Feature Importance ({importance_type})")
++            ax.set_title(f"Feature Importance ({importance_type})")
+\ No newline at end of file
+diff --git a/vnpy/alpha/model/models/mlp_model.py b/vnpy/alpha/model/models/mlp_model.py
+index e17861e5..28c29748 100644
+--- a/vnpy/alpha/model/models/mlp_model.py
++++ b/vnpy/alpha/model/models/mlp_model.py
+@@ -18,134 +18,148 @@ from vnpy.alpha import (
+ )
+ 
+ 
+-        self.input_size: int = input_size
+-        self.hidden_sizes: tuple[int] = hidden_sizes
+-        self.lr: float = lr
+-        self.n_epochs: int = n_epochs
+-        self.batch_size: int = batch_size
+-        self.early_stop_rounds: int = early_stop_rounds
+-        self.eval_steps: int = eval_steps
+-        self.device: str = device
++class MlpModel(AlphaModel):
++    """Multi-layer perceptron regression model with stable preprocessing."""
++
++    def __init__(
++        self,
++        input_size: int | None = None,
++        hidden_sizes: tuple[int, ...] = (256, 128),
++        lr: float = 0.001,
++        n_epochs: int = 300,
++        batch_size: int = 2000,
++        early_stop_rounds: int = 50,
++        eval_steps: int = 20,
++        dropout: float = 0.1,
++        weight_decay: float = 0.0,
++        device: str = "cpu",
++        seed: int | None = 42,
++    ) -> None:
++        self.input_size = input_size
++        self.hidden_sizes = hidden_sizes
++        self.lr = lr
++        self.n_epochs = n_epochs
++        self.batch_size = batch_size
++        self.early_stop_rounds = early_stop_rounds
++        self.eval_steps = eval_steps
++        self.dropout = dropout
++        self.weight_decay = weight_decay
++        self.seed = seed
++        self.device = device if device != "cuda" or torch.cuda.is_available() else "cpu"
++
+         self.fitted: bool = False
+         self.feature_names: list[str] = []
++        self.feature_mean: np.ndarray | None = None
++        self.feature_std: np.ndarray | None = None
+         self.best_step: int | None = None
+ 
+-        # Set random seed for reproducibility
+         if seed is not None:
+             np.random.seed(seed)
+             torch.manual_seed(seed)
++            if torch.cuda.is_available():
++                torch.cuda.manual_seed_all(seed)
+ 
+-        # Set loss function type
+         self._scorer = mean_squared_error
+ 
+-        # Initialize model
+-        self.model: nn.Module = MlpNetwork(
+-            input_size=input_size,
+-            hidden_sizes=hidden_sizes,
+-        )
++    def _sanitize_features(self, X: np.ndarray, fit: bool = False) -> np.ndarray:
++        X = np.asarray(X, dtype=np.float64)
+ 
+-        # Move model to specified device
+-        self.model = self.model.to(device)
+-
+-        # Set optimizer
+-        optimizer_name = optimizer.lower()
+-        if optimizer_name == "adam":
+-            self.optimizer: optim.Optimizer = optim.Adam(
+-                self.model.parameters(),
+-                lr=lr,
+-                weight_decay=weight_decay
+-            )
+-        elif optimizer_name == "sgd":
+-            self.optimizer = optim.SGD(
+-                self.model.parameters(),
+-                lr=lr,
+-                weight_decay=weight_decay
+-            )
+-        else:
+-            raise NotImplementedError(f"optimizer {optimizer} is not supported!")
++        if fit:
++            finite_mask = np.isfinite(X)
++            valid_columns = finite_mask.any(axis=0)
++            if not valid_columns.any():
++                raise ValueError("No valid finite features available for MLP training")
+ 
+-        # Set learning rate scheduler
+-        self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
+-            self.optimizer,
+-            mode="min",
+-            factor=0.5,
+-            patience=10,
+-            threshold=0.0001,
+-            threshold_mode="rel",
+-            cooldown=0,
+-            min_lr=0.00001,
+-            eps=1e-08,
+-        )
++            X = X[:, valid_columns]
++            feature_names = np.array(self.feature_names)
++            self.feature_names = list(feature_names[valid_columns])
++
++            self.feature_mean = np.nanmean(X, axis=0)
++            self.feature_mean = np.where(np.isfinite(self.feature_mean), self.feature_mean, 0.0)
++            self.feature_std = np.nanstd(X, axis=0)
++            self.feature_std = np.where(np.isfinite(self.feature_std) & (self.feature_std > 1e-12), self.feature_std, 1.0)
++
++            if self.input_size is None:
++                self.input_size = X.shape[1]
++
++        X = np.where(np.isfinite(X), X, self.feature_mean)
++        X = np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
++        return X
+ 
+     def fit(
+         self,
+         dataset: AlphaDataset,
+         evaluation_results: dict | None = None,
+     ) -> None:
+-        """
+-        Train the multi-layer perceptron model
+-
+-        Trains the MLP model using the given dataset, with main steps including:
+-        1. Preparing training and validation data
+-        2. Iteratively training for multiple steps
+-        3. Evaluating model performance at fixed intervals
+-        4. Implementing early stopping to prevent overfitting
+-
+-        Parameters
+-        ----------
+-        dataset : AlphaDataset
+-            Dataset object containing training data
+-        evaluation_results : dict
+-            Dictionary for storing evaluation metrics during training
+-        """
+-        # Initialize a new dictionary if evaluation_results is None
+         if evaluation_results is None:
+             evaluation_results = {}
+ 
+-        # Dictionary to store training and validation data
+         train_valid_data: dict[str, dict] = defaultdict(dict)
+ 
+-        # Process training and validation sets separately
+         for segment in [Segment.TRAIN, Segment.VALID]:
+-            # Get learning data and sort by time and trading code
+             df: pl.DataFrame = dataset.fetch_learn(segment)
+             df = df.sort(["datetime", "vt_symbol"])
+ 
+-            # Extract features and labels
+             features = df.select(df.columns[2: -1]).to_numpy()
+             labels = np.array(df["label"])
+ 
+-            # Store feature and label data
++            if segment == Segment.TRAIN:
++                self.feature_names = list(df.columns[2:-1])
++                features = self._sanitize_features(features, fit=True)
++            else:
++                features = self._sanitize_features(features, fit=False)
++
++            label_mask = np.isfinite(labels)
++            features = features[label_mask]
++            labels = labels[label_mask]
++
+             train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
+             train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
+ 
+-            # Initialize evaluation results list
+             evaluation_results[segment] = []
+ 
+-        # Get feature names
+-        df = dataset.fetch_learn(Segment.TRAIN)
+-        self.feature_names = df.columns[2:-1]
++        if self.input_size is None:
++            self.input_size = len(self.feature_names)
++
++        self.model: nn.Module = MlpNetwork(
++            input_size=self.input_size,
++            hidden_sizes=self.hidden_sizes,
++        )
++        self.model = self.model.to(self.device)
++
++        self.optimizer: optim.Optimizer = optim.Adam(
++            self.model.parameters(),
++            lr=self.lr,
++            weight_decay=self.weight_decay
++        )
++
++        self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
++            self.optimizer,
++            mode="min",
++            factor=0.5,
++            patience=10,
++            threshold=0.0001,
++            threshold_mode="rel",
++            cooldown=0,
++            min_lr=0.00001,
++            eps=1e-08,
++        )
+ 
+-        # Initialize training state
+-        early_stop_count: int = 0           # Number of steps without performance improvement
+-        train_loss: float = 0               # Current training loss
+-        best_valid_score: float = np.inf    # Best validation loss
+-        best_params = None                  # Best model parameters
++        early_stop_count: int = 0
++        train_loss: float = 0
++        best_valid_score: float = np.inf
++        best_params = None
+ 
+         train_samples: int = train_valid_data["y"][Segment.TRAIN].shape[0]
+ 
+-        # Iterate through training steps
+         for step in range(1, self.n_epochs + 1):
+-            # Check if early stopping condition is met
+             if early_stop_count >= self.early_stop_rounds:
+                 logger.info("达到早停条件,训练结束")
+                 break
+ 
+-            # Train one batch
+             batch_loss = self._train_step(train_valid_data, train_samples)
+             train_loss += batch_loss
+ 
+-            # Periodically evaluate the model
+             if step % self.eval_steps == 0 or step == self.n_epochs:
+                 early_stop_count, best_valid_score, best_params = self._evaluate_step(
+                     train_valid_data,
+@@ -155,10 +169,10 @@ from vnpy.alpha import (
+                     early_stop_count,
+                     best_valid_score
+                 )
+-        # Mark model as trained
++                train_loss = 0.0
++
+         self.fitted = True
+ 
+-        # Load best model parameters
+         if best_params:
+             self.model.load_state_dict(best_params)
+ 
+@@ -167,30 +181,19 @@ from vnpy.alpha import (
+         train_valid_data: dict[str, dict[Segment, torch.Tensor]],
+         train_samples: int
+     ) -> float:
+-        """
+-        Execute one training step
+-
+-        Parameters
+-
+-        Returns
+-            train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
+-            train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
+-            Current batch loss value
+-        """
+         batch_loss = AverageMeter()
+         self.model.train()
+         self.optimizer.zero_grad()
+ 
+-        # Randomly select batch data
++        batch_indices = np.random.choice(train_samples, self.batch_size, replace=True)
+         batch_features = train_valid_data["x"][Segment.TRAIN][batch_indices]
+         batch_labels = train_valid_data["y"][Segment.TRAIN][batch_indices]
+ 
+-        # Forward and backward propagation
+         predictions = self.model(batch_features)
+         cur_loss = self._loss_fn(predictions, batch_labels)
+         cur_loss.backward()
++        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=5.0)
+ 
+-        # Update model parameters
+         self.optimizer.step()
+         batch_loss.update(cur_loss.item())
+ 
+@@ -205,33 +208,9 @@ from vnpy.alpha import (
+         early_stop_count: int,
+         best_valid_score: float
+     ) -> tuple[int, float, dict[str, torch.Tensor] | None]:
+-        """
+-        Evaluate current model performance
+-
+-        Parameters
+-        ----------
+-        train_valid_data : dict
+-            Training and validation data
+-        evaluation_results : dict
+-            Evaluation results record
+-        step : int
+-            Current training step
+-        train_loss : float
+-            Current training loss
+-        early_stop_count : int
+-            Count of steps without improvement
+-        best_valid_score : float
+-            Best validation loss
+-
+-        Returns
+-        -------
+-        tuple[int, float, dict] | None
+-            Returns updated early stop count, best validation loss, and best model parameters
+-        """
+         early_stop_count += 1
+         train_loss /= self.eval_steps
+ 
+-        # Evaluate model on validation set
+         with torch.no_grad():
+             self.model.eval()
+ 
+@@ -241,12 +220,10 @@ from vnpy.alpha import (
+ 
+             loss_val = valid_loss.item()
+ 
+-        # Record evaluation results
+         logger.info(f"[Step {step}]: train_loss {train_loss:.6f}, valid_loss {loss_val:.6f}")
+         evaluation_results[Segment.TRAIN].append(train_loss)
+         evaluation_results[Segment.VALID].append(loss_val)
+ 
+-        # Update best model if validation performance improves
+         best_params = None
+         if loss_val < best_valid_score:
+             logger.info(f"\t验证集损失从 {best_valid_score:.6f} 降低到 {loss_val:.6f}")
+@@ -255,50 +232,17 @@ from vnpy.alpha import (
+             early_stop_count = 0
+             best_params = copy.deepcopy(self.model.state_dict())
+ 
+-        # Update learning rate
+         if self.scheduler is not None:
+             self.scheduler.step(metrics=valid_loss, epoch=step)
+ 
+         return early_stop_count, best_valid_score, best_params
+ 
+     def _loss_fn(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+-        """
+-        Calculate loss value
+-
+-        Parameters
+-        ----------
+-        pred : torch.Tensor
+-            Model predictions
+-        target : torch.Tensor
+-            Target true values
+-
+-        Returns
+-        -------
+-        torch.Tensor
+-            Calculated loss value
+-        """
+         pred, target = pred.reshape(-1), target.reshape(-1)
+         loss: torch.Tensor = nn.MSELoss()(pred, target)
+         return loss
+ 
+     def _predict_batch(self, data: torch.Tensor, return_cpu: bool = True) -> np.ndarray | torch.Tensor:
+-        """
+-        Neural network prediction function
+-
+-        Parameters
+-        ----------
+-        data : torch.Tensor
+-            Input data
+-        return_cpu : bool, default True
+-            Whether to return CPU tensor
+-        step : Optional[int], optional
+-            Current training step
+-
+-        Returns
+-        -------
+-        np.ndarray | torch.Tensor
+-            Model prediction results
+-        """
+         data = data.to(self.device)
+ 
+         predictions: list[torch.Tensor] = []
+@@ -317,96 +261,48 @@ from vnpy.alpha import (
+             return torch.cat(predictions, dim=0)
+ 
+     def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
+-        """
+-        Model prediction interface
+-
+-        Parameters
+-        ----------
+-        dataset : AlphaDataset
+-            Prediction dataset
+-        segment : Segment
+-            Dataset segment
+-
+-        Returns
+-        -------
+-        np.ndarray
+-            Prediction result array
+-        """
+         if not self.fitted:
+             raise ValueError("Model has not been trained yet!")
+ 
+         df: pl.DataFrame = dataset.fetch_infer(segment)
+         df = df.sort(["datetime", "vt_symbol"])
+ 
+-        data: np.ndarray = df.select(df.columns[2: -1]).to_numpy()
++        data: np.ndarray = df.select(self.feature_names).to_numpy()
++        data = self._sanitize_features(data, fit=False)
+ 
+         return cast(np.ndarray, self._predict_batch(torch.Tensor(data)))
+ 
+-    def _check_tensor_nan(self, tensor: torch.Tensor, name: str) -> None:
+-        """
+-        Check if tensor contains NaN values
+-
+-        Parameters
+-        ----------
+-        tensor : torch.Tensor
+-            Tensor to check
+-        name : str
+-            Tensor name
+-
+-        Returns
+-        -------
+-        None
+-        """
+-        if torch.isnan(tensor).any():
+-            print(f"NaN values detected: {name}")
+-
+     def detail(self) -> pd.DataFrame | None:
+-        """
+-        Output MLP model detail information
+-
+-        Returns
+-        -------
+-        pd.DataFrame
+-            Feature importance dataframe
+-        """
+         if not self.fitted:
+             logger.info("模型尚未训练，无法显示详细信息")
+             return None
+ 
+-        # 显示模型基本信息
+         logger.info(f"输入特征维度: {self.input_size}")
+         logger.info(f"隐藏层大小: {self.hidden_sizes}")
+ 
+-        # 计算模型总参数量
+         total_params = sum(p.numel() for p in self.model.parameters())
+         logger.info(f"模型总参数量: {total_params:,}")
+ 
+-        # 显示训练状态信息
+         logger.info(f"训练设备: {self.device}")
+         logger.info(f"当前学习率: {self.lr}")
+         logger.info(f"批次大小: {self.batch_size}")
+ 
+-        # Calculate feature importance
+         importance_df = self._calculate_feature_importance()
+         return importance_df
+ 
+     def _calculate_feature_importance(self) -> pd.DataFrame:
+-        """
+-        Calculate feature importance
+-
+-        Returns
+-        -------
+-        pd.DataFrame
+-            Feature importance dataframe
+-        """
+         self.model.eval()
+         importance_dict: dict[str, float] = {}
+ 
+         test_data = torch.randn(1000, self.input_size).to(self.device)
+         base_pred = self.model(test_data).detach()
+ 
+-        return cast(np.ndarray, self._predict_batch(torch.Tensor(data)))
+-                importance_dict[feature_name] = importance
++        for i, feature_name in enumerate(self.feature_names):
++            perturbed = test_data.clone()
++            perturbed[:, i] = 0.0
++            perturbed_pred = self.model(perturbed).detach()
++            importance = float(torch.mean(torch.abs(base_pred - perturbed_pred)).cpu())
++            importance_dict[feature_name] = importance
+ 
+         df: pd.DataFrame = pd.DataFrame({
+             "Feature": list(importance_dict.keys()),
+@@ -419,59 +315,17 @@ from vnpy.alpha import (
+ 
+ 
+ class AverageMeter:
+-    """
+-    Class for calculating and storing average and current values
+-
+-    Attributes
+-    ----------
+-    val : float
+-        Current value
+-    avg : float
+-        Average value
+-    sum : float
+-        Sum
+-    count : int
+-        Count
+-    """
+ 
+     def __init__(self) -> None:
+-        """
+-        Initialize AverageMeter
+-
+-        Returns
+-        -------
+-        None
+-        """
+         self.reset()
+ 
+     def reset(self) -> None:
+-        """
+-        Reset all statistics
+-
+-        Returns
+-        -------
+-        None
+-        """
+         self.val: float = 0
+         self.avg: float = 0
+         self.sum: float = 0
+         self.count: int = 0
+ 
+     def update(self, val: float, n: int = 1) -> None:
+-        """
+-        Update statistics
+-
+-        Parameters
+-        ----------
+-        val : float
+-            Current value
+-        n : int, default 1
+-            Current batch size
+-
+-        Returns
+-        -------
+-        None
+-        """
+         self.val = val
+         self.sum += val * n
+         self.count += n
+@@ -479,17 +333,6 @@ class AverageMeter:
+ 
+ 
+ class MlpNetwork(nn.Module):
+-    """
+-    Deep Neural Network Model Structure
+-
+-    Used to build multi-layer perceptron network structure, supporting multiple hidden layers
+-    and different activation functions.
+-
+-    Attributes
+-    ----------
+-    network : nn.ModuleList
+-        List of neural network layers
+-    """
+ 
+     def __init__(
+         self,
+@@ -498,72 +341,29 @@ class MlpNetwork(nn.Module):
+         hidden_sizes: tuple[int] = (256,),
+         activation: str = "LeakyReLU"
+     ) -> None:
+-        """
+-        Constructor
+-
+-        Parameters
+-        ----------
+-        input_size : int
+-            Input feature dimension, i.e., number of features per sample
+-        output_size : int, default 1
+-            Output dimension, used for predicting target values
+-        hidden_sizes : tuple[int], default (256,)
+-            Tuple of hidden layer neuron counts, e.g., (256, 128) represents two hidden layers
+-            with 256 and 128 neurons respectively
+-        activation : str, default "LeakyReLU"
+-            Activation function type, options:
+-            - "LeakyReLU": Leaky ReLU function
+-            - "SiLU": Sigmoid Linear Unit function
+-        """
+         super().__init__()
+ 
+-        # Build network layers
+         layers: list[nn.Module] = []
+         layer_sizes = [input_size] + list(hidden_sizes)
+ 
+-        # Input layer Dropout
+         layers.append(nn.Dropout(0.05))
+ 
+-        # Build hidden layers
+         for in_size, out_size in zip(layer_sizes[:-1], layer_sizes[1:], strict=False):
+-            # Add a neural network block: linear layer + batch normalization + activation function
+             layers.extend([
+                 nn.Linear(in_size, out_size),
+                 nn.BatchNorm1d(out_size),
+                 self._get_activation(activation)
+             ])
+ 
+-        # Output layer
+         layers.extend([
+             nn.Dropout(0.05),
+             nn.Linear(hidden_sizes[-1], output_size)
+         ])
+ 
+-        # Combine all layers into a sequence
+         self.network = nn.ModuleList(layers)
+-
+-        # Initialize network weights
+         self._initialize_weights()
+ 
+     def _get_activation(self, name: str) -> nn.Module:
+-        """
+-        Get specified activation function layer
+-
+-        Parameters
+-        ----------
+-        name : str
+-            Activation function name
+-
+-        Returns
+-        -------
+-        nn.Module
+-            Activation function layer instance
+-
+-        Raises
+-        ------
+-        ValueError
+-            When an unsupported activation function type is specified
+-        """
+         if name == "LeakyReLU":
+             return nn.LeakyReLU(negative_slope=0.1)
+         elif name == "SiLU":
+@@ -572,40 +372,16 @@ class MlpNetwork(nn.Module):
+             raise ValueError(f"Unsupported activation function type: {name}")
+ 
+     def _initialize_weights(self) -> None:
+-        """
+-        Initialize network weight parameters
+-
+-        Uses Kaiming initialization method for all linear layers, which is particularly
+-        suitable for deep networks using LeakyReLU activation functions.
+-
+-        Returns
+-        -------
+-        None
+-        """
+         for module in self.modules():
+             if isinstance(module, nn.Linear):
+                 nn.init.kaiming_normal_(
+                     module.weight,
+-                    a=0.1,                  # LeakyReLU negative slope
+-                    mode="fan_in",          # Scale using input node count
++                    a=0.1,
++                    mode="fan_in",
+                     nonlinearity="leaky_relu"
+                 )
+ 
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+-        """
+-        Forward propagation calculation
+-
+-        Parameters
+-        ----------
+-        x : torch.Tensor
+-            Input feature tensor, shape (batch_size, input_size)
+-
+-        Returns
+-        -------
+-        torch.Tensor
+-            Model output tensor, shape (batch_size, output_size)
+-        """
+-        # Pass through all layers in the network sequentially
+         for layer in self.network:
+             x = layer(x)
+-        return x
++        return x
+\ No newline at end of file

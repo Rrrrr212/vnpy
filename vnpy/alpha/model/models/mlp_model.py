@@ -18,53 +18,121 @@ from vnpy.alpha import (
 )
 
 
-        self.input_size: int = input_size
-        self.hidden_sizes: tuple[int] = hidden_sizes
-        self.lr: float = lr
-        self.n_epochs: int = n_epochs
-        self.batch_size: int = batch_size
-        self.early_stop_rounds: int = early_stop_rounds
-        self.eval_steps: int = eval_steps
-        self.device: str = device
+class MlpModel(AlphaModel):
+    """Multi-layer perceptron regression model with stable preprocessing."""
+
+    def __init__(
+        self,
+        input_size: int | None = None,
+        hidden_sizes: tuple[int, ...] = (256, 128),
+        lr: float = 0.001,
+        n_epochs: int = 300,
+        batch_size: int = 2000,
+        early_stop_rounds: int = 50,
+        eval_steps: int = 20,
+        dropout: float = 0.1,
+        weight_decay: float = 0.0,
+        device: str = "cpu",
+        seed: int | None = 42,
+    ) -> None:
+        self.input_size = input_size
+        self.hidden_sizes = hidden_sizes
+        self.lr = lr
+        self.n_epochs = n_epochs
+        self.batch_size = batch_size
+        self.early_stop_rounds = early_stop_rounds
+        self.eval_steps = eval_steps
+        self.dropout = dropout
+        self.weight_decay = weight_decay
+        self.seed = seed
+        self.device = device if device != "cuda" or torch.cuda.is_available() else "cpu"
+
         self.fitted: bool = False
         self.feature_names: list[str] = []
+        self.feature_mean: np.ndarray | None = None
+        self.feature_std: np.ndarray | None = None
         self.best_step: int | None = None
 
-        # Set random seed for reproducibility
         if seed is not None:
             np.random.seed(seed)
             torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
 
-        # Set loss function type
         self._scorer = mean_squared_error
 
-        # Initialize model
+    def _sanitize_features(self, X: np.ndarray, fit: bool = False) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+
+        if fit:
+            finite_mask = np.isfinite(X)
+            valid_columns = finite_mask.any(axis=0)
+            if not valid_columns.any():
+                raise ValueError("No valid finite features available for MLP training")
+
+            X = X[:, valid_columns]
+            feature_names = np.array(self.feature_names)
+            self.feature_names = list(feature_names[valid_columns])
+
+            self.feature_mean = np.nanmean(X, axis=0)
+            self.feature_mean = np.where(np.isfinite(self.feature_mean), self.feature_mean, 0.0)
+            self.feature_std = np.nanstd(X, axis=0)
+            self.feature_std = np.where(np.isfinite(self.feature_std) & (self.feature_std > 1e-12), self.feature_std, 1.0)
+
+            if self.input_size is None:
+                self.input_size = X.shape[1]
+
+        X = np.where(np.isfinite(X), X, self.feature_mean)
+        X = np.clip((X - self.feature_mean) / self.feature_std, -10.0, 10.0)
+        return X
+
+    def fit(
+        self,
+        dataset: AlphaDataset,
+        evaluation_results: dict | None = None,
+    ) -> None:
+        if evaluation_results is None:
+            evaluation_results = {}
+
+        train_valid_data: dict[str, dict] = defaultdict(dict)
+
+        for segment in [Segment.TRAIN, Segment.VALID]:
+            df: pl.DataFrame = dataset.fetch_learn(segment)
+            df = df.sort(["datetime", "vt_symbol"])
+
+            features = df.select(df.columns[2: -1]).to_numpy()
+            labels = np.array(df["label"])
+
+            if segment == Segment.TRAIN:
+                self.feature_names = list(df.columns[2:-1])
+                features = self._sanitize_features(features, fit=True)
+            else:
+                features = self._sanitize_features(features, fit=False)
+
+            label_mask = np.isfinite(labels)
+            features = features[label_mask]
+            labels = labels[label_mask]
+
+            train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
+            train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
+
+            evaluation_results[segment] = []
+
+        if self.input_size is None:
+            self.input_size = len(self.feature_names)
+
         self.model: nn.Module = MlpNetwork(
-            input_size=input_size,
-            hidden_sizes=hidden_sizes,
+            input_size=self.input_size,
+            hidden_sizes=self.hidden_sizes,
+        )
+        self.model = self.model.to(self.device)
+
+        self.optimizer: optim.Optimizer = optim.Adam(
+            self.model.parameters(),
+            lr=self.lr,
+            weight_decay=self.weight_decay
         )
 
-        # Move model to specified device
-        self.model = self.model.to(device)
-
-        # Set optimizer
-        optimizer_name = optimizer.lower()
-        if optimizer_name == "adam":
-            self.optimizer: optim.Optimizer = optim.Adam(
-                self.model.parameters(),
-                lr=lr,
-                weight_decay=weight_decay
-            )
-        elif optimizer_name == "sgd":
-            self.optimizer = optim.SGD(
-                self.model.parameters(),
-                lr=lr,
-                weight_decay=weight_decay
-            )
-        else:
-            raise NotImplementedError(f"optimizer {optimizer} is not supported!")
-
-        # Set learning rate scheduler
         self.scheduler: optim.lr_scheduler.ReduceLROnPlateau = optim.lr_scheduler.ReduceLROnPlateau(
             self.optimizer,
             mode="min",
@@ -77,75 +145,21 @@ from vnpy.alpha import (
             eps=1e-08,
         )
 
-    def fit(
-        self,
-        dataset: AlphaDataset,
-        evaluation_results: dict | None = None,
-    ) -> None:
-        """
-        Train the multi-layer perceptron model
-
-        Trains the MLP model using the given dataset, with main steps including:
-        1. Preparing training and validation data
-        2. Iteratively training for multiple steps
-        3. Evaluating model performance at fixed intervals
-        4. Implementing early stopping to prevent overfitting
-
-        Parameters
-        ----------
-        dataset : AlphaDataset
-            Dataset object containing training data
-        evaluation_results : dict
-            Dictionary for storing evaluation metrics during training
-        """
-        # Initialize a new dictionary if evaluation_results is None
-        if evaluation_results is None:
-            evaluation_results = {}
-
-        # Dictionary to store training and validation data
-        train_valid_data: dict[str, dict] = defaultdict(dict)
-
-        # Process training and validation sets separately
-        for segment in [Segment.TRAIN, Segment.VALID]:
-            # Get learning data and sort by time and trading code
-            df: pl.DataFrame = dataset.fetch_learn(segment)
-            df = df.sort(["datetime", "vt_symbol"])
-
-            # Extract features and labels
-            features = df.select(df.columns[2: -1]).to_numpy()
-            labels = np.array(df["label"])
-
-            # Store feature and label data
-            train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
-            train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
-
-            # Initialize evaluation results list
-            evaluation_results[segment] = []
-
-        # Get feature names
-        df = dataset.fetch_learn(Segment.TRAIN)
-        self.feature_names = df.columns[2:-1]
-
-        # Initialize training state
-        early_stop_count: int = 0           # Number of steps without performance improvement
-        train_loss: float = 0               # Current training loss
-        best_valid_score: float = np.inf    # Best validation loss
-        best_params = None                  # Best model parameters
+        early_stop_count: int = 0
+        train_loss: float = 0
+        best_valid_score: float = np.inf
+        best_params = None
 
         train_samples: int = train_valid_data["y"][Segment.TRAIN].shape[0]
 
-        # Iterate through training steps
         for step in range(1, self.n_epochs + 1):
-            # Check if early stopping condition is met
             if early_stop_count >= self.early_stop_rounds:
                 logger.info("达到早停条件,训练结束")
                 break
 
-            # Train one batch
             batch_loss = self._train_step(train_valid_data, train_samples)
             train_loss += batch_loss
 
-            # Periodically evaluate the model
             if step % self.eval_steps == 0 or step == self.n_epochs:
                 early_stop_count, best_valid_score, best_params = self._evaluate_step(
                     train_valid_data,
@@ -155,10 +169,10 @@ from vnpy.alpha import (
                     early_stop_count,
                     best_valid_score
                 )
-        # Mark model as trained
+                train_loss = 0.0
+
         self.fitted = True
 
-        # Load best model parameters
         if best_params:
             self.model.load_state_dict(best_params)
 
@@ -167,30 +181,19 @@ from vnpy.alpha import (
         train_valid_data: dict[str, dict[Segment, torch.Tensor]],
         train_samples: int
     ) -> float:
-        """
-        Execute one training step
-
-        Parameters
-
-        Returns
-            train_valid_data["x"][segment] = torch.from_numpy(features).float().to(self.device)
-            train_valid_data["y"][segment] = torch.from_numpy(labels).float().to(self.device)
-            Current batch loss value
-        """
         batch_loss = AverageMeter()
         self.model.train()
         self.optimizer.zero_grad()
 
-        # Randomly select batch data
+        batch_indices = np.random.choice(train_samples, self.batch_size, replace=True)
         batch_features = train_valid_data["x"][Segment.TRAIN][batch_indices]
         batch_labels = train_valid_data["y"][Segment.TRAIN][batch_indices]
 
-        # Forward and backward propagation
         predictions = self.model(batch_features)
         cur_loss = self._loss_fn(predictions, batch_labels)
         cur_loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=5.0)
 
-        # Update model parameters
         self.optimizer.step()
         batch_loss.update(cur_loss.item())
 
@@ -205,33 +208,9 @@ from vnpy.alpha import (
         early_stop_count: int,
         best_valid_score: float
     ) -> tuple[int, float, dict[str, torch.Tensor] | None]:
-        """
-        Evaluate current model performance
-
-        Parameters
-        ----------
-        train_valid_data : dict
-            Training and validation data
-        evaluation_results : dict
-            Evaluation results record
-        step : int
-            Current training step
-        train_loss : float
-            Current training loss
-        early_stop_count : int
-            Count of steps without improvement
-        best_valid_score : float
-            Best validation loss
-
-        Returns
-        -------
-        tuple[int, float, dict] | None
-            Returns updated early stop count, best validation loss, and best model parameters
-        """
         early_stop_count += 1
         train_loss /= self.eval_steps
 
-        # Evaluate model on validation set
         with torch.no_grad():
             self.model.eval()
 
@@ -241,12 +220,10 @@ from vnpy.alpha import (
 
             loss_val = valid_loss.item()
 
-        # Record evaluation results
         logger.info(f"[Step {step}]: train_loss {train_loss:.6f}, valid_loss {loss_val:.6f}")
         evaluation_results[Segment.TRAIN].append(train_loss)
         evaluation_results[Segment.VALID].append(loss_val)
 
-        # Update best model if validation performance improves
         best_params = None
         if loss_val < best_valid_score:
             logger.info(f"\t验证集损失从 {best_valid_score:.6f} 降低到 {loss_val:.6f}")
@@ -255,50 +232,17 @@ from vnpy.alpha import (
             early_stop_count = 0
             best_params = copy.deepcopy(self.model.state_dict())
 
-        # Update learning rate
         if self.scheduler is not None:
             self.scheduler.step(metrics=valid_loss, epoch=step)
 
         return early_stop_count, best_valid_score, best_params
 
     def _loss_fn(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        """
-        Calculate loss value
-
-        Parameters
-        ----------
-        pred : torch.Tensor
-            Model predictions
-        target : torch.Tensor
-            Target true values
-
-        Returns
-        -------
-        torch.Tensor
-            Calculated loss value
-        """
         pred, target = pred.reshape(-1), target.reshape(-1)
         loss: torch.Tensor = nn.MSELoss()(pred, target)
         return loss
 
     def _predict_batch(self, data: torch.Tensor, return_cpu: bool = True) -> np.ndarray | torch.Tensor:
-        """
-        Neural network prediction function
-
-        Parameters
-        ----------
-        data : torch.Tensor
-            Input data
-        return_cpu : bool, default True
-            Whether to return CPU tensor
-        step : Optional[int], optional
-            Current training step
-
-        Returns
-        -------
-        np.ndarray | torch.Tensor
-            Model prediction results
-        """
         data = data.to(self.device)
 
         predictions: list[torch.Tensor] = []
@@ -317,96 +261,48 @@ from vnpy.alpha import (
             return torch.cat(predictions, dim=0)
 
     def predict(self, dataset: AlphaDataset, segment: Segment) -> np.ndarray:
-        """
-        Model prediction interface
-
-        Parameters
-        ----------
-        dataset : AlphaDataset
-            Prediction dataset
-        segment : Segment
-            Dataset segment
-
-        Returns
-        -------
-        np.ndarray
-            Prediction result array
-        """
         if not self.fitted:
             raise ValueError("Model has not been trained yet!")
 
         df: pl.DataFrame = dataset.fetch_infer(segment)
         df = df.sort(["datetime", "vt_symbol"])
 
-        data: np.ndarray = df.select(df.columns[2: -1]).to_numpy()
+        data: np.ndarray = df.select(self.feature_names).to_numpy()
+        data = self._sanitize_features(data, fit=False)
 
         return cast(np.ndarray, self._predict_batch(torch.Tensor(data)))
 
-    def _check_tensor_nan(self, tensor: torch.Tensor, name: str) -> None:
-        """
-        Check if tensor contains NaN values
-
-        Parameters
-        ----------
-        tensor : torch.Tensor
-            Tensor to check
-        name : str
-            Tensor name
-
-        Returns
-        -------
-        None
-        """
-        if torch.isnan(tensor).any():
-            print(f"NaN values detected: {name}")
-
     def detail(self) -> pd.DataFrame | None:
-        """
-        Output MLP model detail information
-
-        Returns
-        -------
-        pd.DataFrame
-            Feature importance dataframe
-        """
         if not self.fitted:
             logger.info("模型尚未训练，无法显示详细信息")
             return None
 
-        # 显示模型基本信息
         logger.info(f"输入特征维度: {self.input_size}")
         logger.info(f"隐藏层大小: {self.hidden_sizes}")
 
-        # 计算模型总参数量
         total_params = sum(p.numel() for p in self.model.parameters())
         logger.info(f"模型总参数量: {total_params:,}")
 
-        # 显示训练状态信息
         logger.info(f"训练设备: {self.device}")
         logger.info(f"当前学习率: {self.lr}")
         logger.info(f"批次大小: {self.batch_size}")
 
-        # Calculate feature importance
         importance_df = self._calculate_feature_importance()
         return importance_df
 
     def _calculate_feature_importance(self) -> pd.DataFrame:
-        """
-        Calculate feature importance
-
-        Returns
-        -------
-        pd.DataFrame
-            Feature importance dataframe
-        """
         self.model.eval()
         importance_dict: dict[str, float] = {}
 
         test_data = torch.randn(1000, self.input_size).to(self.device)
         base_pred = self.model(test_data).detach()
 
-        return cast(np.ndarray, self._predict_batch(torch.Tensor(data)))
-                importance_dict[feature_name] = importance
+        for i, feature_name in enumerate(self.feature_names):
+            perturbed = test_data.clone()
+            perturbed[:, i] = 0.0
+            perturbed_pred = self.model(perturbed).detach()
+            importance = float(torch.mean(torch.abs(base_pred - perturbed_pred)).cpu())
+            importance_dict[feature_name] = importance
 
         df: pd.DataFrame = pd.DataFrame({
             "Feature": list(importance_dict.keys()),
@@ -419,59 +315,17 @@ from vnpy.alpha import (
 
 
 class AverageMeter:
-    """
-    Class for calculating and storing average and current values
-
-    Attributes
-    ----------
-    val : float
-        Current value
-    avg : float
-        Average value
-    sum : float
-        Sum
-    count : int
-        Count
-    """
 
     def __init__(self) -> None:
-        """
-        Initialize AverageMeter
-
-        Returns
-        -------
-        None
-        """
         self.reset()
 
     def reset(self) -> None:
-        """
-        Reset all statistics
-
-        Returns
-        -------
-        None
-        """
         self.val: float = 0
         self.avg: float = 0
         self.sum: float = 0
         self.count: int = 0
 
     def update(self, val: float, n: int = 1) -> None:
-        """
-        Update statistics
-
-        Parameters
-        ----------
-        val : float
-            Current value
-        n : int, default 1
-            Current batch size
-
-        Returns
-        -------
-        None
-        """
         self.val = val
         self.sum += val * n
         self.count += n
@@ -479,17 +333,6 @@ class AverageMeter:
 
 
 class MlpNetwork(nn.Module):
-    """
-    Deep Neural Network Model Structure
-
-    Used to build multi-layer perceptron network structure, supporting multiple hidden layers
-    and different activation functions.
-
-    Attributes
-    ----------
-    network : nn.ModuleList
-        List of neural network layers
-    """
 
     def __init__(
         self,
@@ -498,72 +341,29 @@ class MlpNetwork(nn.Module):
         hidden_sizes: tuple[int] = (256,),
         activation: str = "LeakyReLU"
     ) -> None:
-        """
-        Constructor
-
-        Parameters
-        ----------
-        input_size : int
-            Input feature dimension, i.e., number of features per sample
-        output_size : int, default 1
-            Output dimension, used for predicting target values
-        hidden_sizes : tuple[int], default (256,)
-            Tuple of hidden layer neuron counts, e.g., (256, 128) represents two hidden layers
-            with 256 and 128 neurons respectively
-        activation : str, default "LeakyReLU"
-            Activation function type, options:
-            - "LeakyReLU": Leaky ReLU function
-            - "SiLU": Sigmoid Linear Unit function
-        """
         super().__init__()
 
-        # Build network layers
         layers: list[nn.Module] = []
         layer_sizes = [input_size] + list(hidden_sizes)
 
-        # Input layer Dropout
         layers.append(nn.Dropout(0.05))
 
-        # Build hidden layers
         for in_size, out_size in zip(layer_sizes[:-1], layer_sizes[1:], strict=False):
-            # Add a neural network block: linear layer + batch normalization + activation function
             layers.extend([
                 nn.Linear(in_size, out_size),
                 nn.BatchNorm1d(out_size),
                 self._get_activation(activation)
             ])
 
-        # Output layer
         layers.extend([
             nn.Dropout(0.05),
             nn.Linear(hidden_sizes[-1], output_size)
         ])
 
-        # Combine all layers into a sequence
         self.network = nn.ModuleList(layers)
-
-        # Initialize network weights
         self._initialize_weights()
 
     def _get_activation(self, name: str) -> nn.Module:
-        """
-        Get specified activation function layer
-
-        Parameters
-        ----------
-        name : str
-            Activation function name
-
-        Returns
-        -------
-        nn.Module
-            Activation function layer instance
-
-        Raises
-        ------
-        ValueError
-            When an unsupported activation function type is specified
-        """
         if name == "LeakyReLU":
             return nn.LeakyReLU(negative_slope=0.1)
         elif name == "SiLU":
@@ -572,40 +372,16 @@ class MlpNetwork(nn.Module):
             raise ValueError(f"Unsupported activation function type: {name}")
 
     def _initialize_weights(self) -> None:
-        """
-        Initialize network weight parameters
-
-        Uses Kaiming initialization method for all linear layers, which is particularly
-        suitable for deep networks using LeakyReLU activation functions.
-
-        Returns
-        -------
-        None
-        """
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.kaiming_normal_(
                     module.weight,
-                    a=0.1,                  # LeakyReLU negative slope
-                    mode="fan_in",          # Scale using input node count
+                    a=0.1,
+                    mode="fan_in",
                     nonlinearity="leaky_relu"
                 )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Forward propagation calculation
-
-        Parameters
-        ----------
-        x : torch.Tensor
-            Input feature tensor, shape (batch_size, input_size)
-
-        Returns
-        -------
-        torch.Tensor
-            Model output tensor, shape (batch_size, output_size)
-        """
-        # Pass through all layers in the network sequentially
         for layer in self.network:
             x = layer(x)
         return x

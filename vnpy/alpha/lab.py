@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from collections import defaultdict
 from functools import lru_cache
 
+import numpy as np
 import polars as pl
 
 from vnpy.trader.object import BarData
@@ -206,7 +207,10 @@ class AlphaLab:
                 pl.col("volume"),
                 pl.col("turnover"),
                 pl.col("open_interest"),
-                (pl.col("turnover") / pl.col("volume")).alias("vwap")
+                pl.when(pl.col("volume") > 1e-9)
+                .then(pl.col("turnover") / pl.col("volume"))
+                .otherwise(0.0)
+                .alias("vwap")
             )
 
             # Check for empty data
@@ -215,6 +219,8 @@ class AlphaLab:
 
             # Normalize prices
             close_0: float = df.select(pl.col("close")).item(0, 0)
+            if close_0 == 0.0 or not np.isfinite(close_0):
+                close_0 = 1.0
 
             df = df.with_columns(
                 (pl.col("open") / close_0).alias("open"),
